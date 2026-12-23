@@ -898,6 +898,10 @@ class DailyCourtLvrRunner:
             font-weight: 800;
             color: #fde047;
         }}
+        @keyframes b3dLauncherPulse {{
+            0%, 100% {{ box-shadow: 0 10px 26px rgba(37, 99, 235, 0.5), 0 0 0 3px rgba(147, 197, 253, 0.55); }}
+            50% {{ box-shadow: 0 12px 32px rgba(37, 99, 235, 0.72), 0 0 0 6px rgba(147, 197, 253, 0.35); }}
+        }}
         #building3dLauncher {{
             position: fixed;
             right: max(18px, env(safe-area-inset-right));
@@ -906,20 +910,23 @@ class DailyCourtLvrRunner:
             display: none;
             align-items: center;
             gap: 8px;
-            padding: 10px 16px;
-            min-height: 44px;
+            padding: 12px 22px;
+            min-height: 48px;
             border-radius: 999px;
-            border: 1px solid rgba(148, 163, 184, 0.35);
-            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            border: 2px solid #93c5fd;
+            background: linear-gradient(135deg, #2563eb 0%, #1d4ed8 100%);
             color: #ffffff;
-            font-size: 14px;
-            font-weight: 800;
+            font-size: 16px;
+            font-weight: 900;
+            letter-spacing: 0.5px;
             font-family: inherit;
             cursor: pointer;
-            box-shadow: 0 10px 25px rgba(15, 23, 42, 0.35);
+            animation: b3dLauncherPulse 2.4s ease-in-out infinite;
+            transition: transform 0.18s ease, background 0.18s ease;
         }}
         #building3dLauncher:hover {{
-            background: #2563eb;
+            background: linear-gradient(135deg, #1d4ed8 0%, #1e40af 100%);
+            transform: translateY(-2px) scale(1.03);
         }}
 
         /* iPhone / 小螢幕響應式原生風格適配 */
@@ -1057,8 +1064,8 @@ class DailyCourtLvrRunner:
     </dialog>
 
     <!-- 縮小後的右下方快速開啟按鈕 -->
-    <button type="button" id="building3dLauncher" onclick="reopen3dPanel()" aria-label="開啟建物 3D 樓層模型">
-        🏢 3D 樓層模型
+    <button type="button" id="building3dLauncher" onclick="reopen3dPanel()" aria-label="開啟3D模型">
+        🏢 開啟3D模型
     </button>
 
     <script>
@@ -1362,7 +1369,7 @@ class DailyCourtLvrRunner:
                 : `成交 NT$ ${{r.lvr_price_str}}`;
 
             if (launcher) {{
-                launcher.innerText = `🏢 3D 模型 (${{info.summary}})`;
+                launcher.innerText = '🏢 開啟3D模型';
             }}
         }}
 
