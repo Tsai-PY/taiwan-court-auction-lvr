@@ -183,17 +183,23 @@ class CourtAuctionCrawler:
 
     def _parse_record(self, raw: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         """清理與規範化單筆法拍資料"""
-        county = (raw.get("hsimun") or "").strip()
+        county = (raw.get("hsimun") or "").strip().replace("巿", "市").replace("台", "臺")
         town = (raw.get("ctmd") or "").strip()
-        address = (raw.get("budadd") or "").strip()
+        address = (raw.get("budadd") or "").strip().replace("巿", "市")
         sec = (raw.get("sec") or "").strip()
 
         # 如果住址為空但有土地坐落
         if not address:
             address = f"{county}{town}{sec}" + (raw.get("landno") or "")
+        # A8: 若地址缺少縣市或行政區前綴（且非「同上」），補齊縣市行政區以利搜尋
+        if address and not address.startswith("同上") and not address.startswith("未"):
+            if county and not (address.startswith("臺南") or address.startswith("台南") or address.startswith("高雄")):
+                if town and not address.startswith(town):
+                    address = f"{county}{town}{address}"
+                else:
+                    address = f"{county}{address}"
 
-        # 規範化縣市名稱 (例如 台北市 -> 臺北市)
-        clean_county = county.replace("台", "臺")
+        clean_county = county
 
         # 拍賣底價
         summinprc = raw.get("summinprc") or 0
@@ -209,23 +215,38 @@ class CourtAuctionCrawler:
         saleno = str(raw.get("saleno") or "")
         sale_round_str = f"第{saleno}拍" if saleno else "拍次未標明"
 
-        # 拍賣日期 (民國年月日)
-        saledate = str(raw.get("saledate1") or raw.get("saledate") or "")
-        if len(saledate) == 7:  # e.g. 1131022 -> 113/10/22
+        # 拍賣日期 (民國年月日 -> 格式化與西元 ISO 日期供精準排序與剩餘天數計算)
+        saledate = re.sub(r"\D", "", str(raw.get("saledate1") or raw.get("saledate") or ""))
+        sale_date_iso = ""
+        if len(saledate) == 7:  # e.g. 1151223 -> 115/12/23 & 2026-12-23
             date_formatted = f"{saledate[:3]}/{saledate[3:5]}/{saledate[5:]}"
+            try:
+                west_y = int(saledate[:3]) + 1911
+                sale_date_iso = f"{west_y:04d}-{int(saledate[3:5]):02d}-{int(saledate[5:7]):02d}"
+            except ValueError:
+                sale_date_iso = ""
         else:
             date_formatted = saledate
 
-        # 案號
+        # 案號與標別 (P0-6 主鍵)
         crmyy = raw.get("crmyy") or ""
         crmid = raw.get("crmid") or ""
         crmno = raw.get("crmno") or ""
         case_no = f"{crmyy}年度{crmid}字第{crmno}號" if crmyy else (raw.get("crm") or "")
+        batch_no = str(raw.get("batchno") or "").strip()
 
         # 點交情形
         checkyn = (raw.get("checkynstr") or "").strip()
         if not checkyn:
             checkyn = "點交" if raw.get("checkyn") == "Y" else "不點交"
+
+        # 建物面積 (平方公尺 -> 坪) 與權利範圍
+        try:
+            btotal_sqm = float(raw.get("btotal") or 0)
+        except (ValueError, TypeError):
+            btotal_sqm = 0.0
+        building_ping = round(btotal_sqm * 0.3025, 2) if btotal_sqm > 0 else 0.0
+        rrange_raw = str(raw.get("rrange") or "").strip()
 
         filenm = (raw.get("filenm") or "").strip()
         doc_url = f"{self.BASE_URL}/wkw/WHD1A02/DO_VIEWPDF.htm?filenm={urllib.parse.quote(filenm)}" if filenm else ""
@@ -239,10 +260,14 @@ class CourtAuctionCrawler:
             "price_str": price_str,
             "sale_round": sale_round_str,
             "sale_date": date_formatted,
-            "court_name": raw.get("crtnm") or "",
+            "sale_date_iso": sale_date_iso,
+            "court_name": (raw.get("crtnm") or "").strip(),
             "case_no": case_no,
+            "batch_no": batch_no,
             "check_status": checkyn,
-            "building_area": raw.get("btotal") or 0,
+            "building_area": btotal_sqm,
+            "building_ping": building_ping,
+            "rrange_raw": rrange_raw,
             "raw_id": raw.get("rowid") or "",
             "doc_filenm": filenm,
             "doc_url": doc_url,
@@ -403,7 +428,8 @@ class CourtAuctionCrawler:
                     target_floors.append(-b_num)
                     basement_floors = max(basement_floors, b_num)
             clean_addr = re.sub(r"地下[0-9０-９一二三四五六七八九十兩]*[層樓室]?", "", address)
-            for m_f in re.finditer(r"號.*?([0-9０-９一二三四五六七八九十兩]+)\s*[樓層F]", clean_addr):
+            # A8 修正：正確匹配「五之1樓」-> 5F、「十樓之6」-> 10F，避免誤抓「之1」成為 1F
+            for m_f in re.finditer(r"號[^號]*?([0-9０-９一二三四五六七八九十兩]+)(?:之[0-9０-９]+)?\s*[樓層F]", clean_addr):
                 val = cls._cn_to_int(m_f.group(1))
                 if val and 1 <= val <= 80:
                     target_floors.append(val)
@@ -446,6 +472,112 @@ class CourtAuctionCrawler:
             "target_label": target_label,
             "summary": f"{target_label} / 共{total_floors}層"
         }
+
+    @classmethod
+    def extract_pdf_details(cls, pdf_path: str, address: str = "") -> Dict[str, Any]:
+        """
+        P0-7: 從法院公告 PDF 解析保證金、投標時間、持分比例、使用情形與優先承買權
+        """
+        result: Dict[str, Any] = {
+            "deposit": None,
+            "deposit_str": "—",
+            "bid_time": "—",
+            "share_ratio": 1.0,
+            "share_text": "全部",
+            "is_share": False,
+            "building_ping_pdf": 0.0,
+            "usage_summary": "公告未載明",
+            "preemption_note": "公告未載明",
+        }
+        if not pdf_path or not os.path.exists(pdf_path):
+            return result
+
+        try:
+            import pypdf
+            reader = pypdf.PdfReader(pdf_path)
+            full_text = "\n".join((p.extract_text() or "") for p in reader.pages)
+            compact = re.sub(r"[ \t\u3000]+", "", full_text)
+
+            # 1. 保證金 (目標解析率 >= 95%)
+            m_dep = re.search(r"保證金(?:金額)?(?:合計)?(?:為)?(?:新台幣|新臺幣)?[:：]?\s*([0-9,]+)\s*元", compact)
+            if not m_dep:
+                m_dep = re.search(r"保證金(?:新台幣|新臺幣)?[:：]?\s*([0-9,]+)", compact)
+            if m_dep:
+                dep_num = int(m_dep.group(1).replace(",", ""))
+                if dep_num > 0:
+                    result["deposit"] = dep_num
+                    result["deposit_str"] = f"{dep_num:,}"
+
+            # 2. 投標日期與時間
+            m_time = re.search(r"(?:投標日期|開標日期|拍賣日期|訂於)[:：]?(?:中華民國|民國)?\d+年\d+月\d+日([上下]午[0-9點時分至到\-:：~～]+)", compact)
+            if not m_time:
+                m_time = re.search(r"([上下]午\d+[點時]\d*分?(?:至|到|-|~)[上下]?午?\d+[點時]\d*分?)", compact)
+            if m_time:
+                result["bid_time"] = m_time.group(1)[:24]
+
+            # 3. 持分比例 (權利範圍)
+            if re.search(r"拍賣(?:標的)?(?:係|為|均係)?(?:不動產)?應有部[分份]", compact):
+                result["is_share"] = True
+            m_share = re.search(r"([0-9]+)分之([0-9]+)", compact)
+            if m_share and not re.search(r"權利範圍\s*全部", compact):
+                denom = int(m_share.group(1))
+                numer = int(m_share.group(2))
+                if denom > 1 and 0 < numer < denom:
+                    # 若文中明確提到應有部分，或權利範圍欄位不是全部
+                    if result["is_share"] or "持分" in compact or "共有人" in compact:
+                        result["share_ratio"] = round(numer / denom, 4)
+                        result["share_text"] = f"{denom}分之{numer}"
+                        result["is_share"] = True
+
+            # 4. PDF 建物合計面積 (平方公尺 -> 坪)
+            m_area = re.search(r"合計[:：]([0-9]+(?:\.[0-9]+)?)", compact)
+            if m_area:
+                sqm = float(m_area.group(1))
+                if 1.0 <= sqm <= 50000.0:
+                    result["building_ping_pdf"] = round(sqm * 0.3025, 2)
+
+            # 5. 使用情形摘要
+            m_use = re.search(r"使用情形\s*([^\n]{6,120}(?:\n[^\n]{1,60})?)", full_text)
+            if m_use:
+                use_clean = re.sub(r"\s+", "", m_use.group(1))
+                use_clean = re.split(r"備註|一、", use_clean)[0].strip()
+                if use_clean:
+                    result["usage_summary"] = (use_clean[:72] + "…") if len(use_clean) > 72 else use_clean
+
+            # 6. 優先承買權
+            if re.search(r"無優先承[買購]權", compact):
+                result["preemption_note"] = "無優先承買權"
+            elif re.search(r"優先承[買購]權", compact):
+                result["preemption_note"] = "有優先承買權（詳公告）"
+        except Exception:
+            pass
+
+        return result
+
+    @staticmethod
+    def classify_court_type(address: str, floor_info: Optional[Dict[str, Any]]) -> str:
+        """P0-2: 依建物樓高與地址分類法拍物件型態：大樓 / 華廈 / 公寓 / 透天 / 車位 / 未保存 / 土地 / 不可比"""
+        addr = address or ""
+        if "共同使用部分" in addr or "同上" in addr:
+            return "不可比"
+        if ("未保存登記" in addr or "未辦保存登記" in addr) and "號" not in addr:
+            return "未保存"
+        if "地號" in addr and "號" not in addr.replace("地號", ""):
+            return "土地"
+        if floor_info:
+            tf = floor_info.get("total_floors") or 0
+            t_floors = floor_info.get("target_floors") or []
+            if t_floors and all(f < 0 for f in t_floors):
+                return "車位"
+            if tf >= 11:
+                return "大樓"
+            if 6 <= tf <= 10:
+                return "華廈"
+            if 1 <= tf <= 5:
+                if floor_info.get("is_whole") or tf == 1:
+                    return "透天"
+                return "公寓"
+        return "不可比"
 
 
 if __name__ == "__main__":

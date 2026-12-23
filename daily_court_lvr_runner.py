@@ -81,71 +81,131 @@ class DailyCourtLvrRunner:
             print("⚠️ 未取得任何臺南市或高雄市法拍資料，可能是司法院網站維護或連線逾時。")
             return {"count": 0, "csv_path": "", "html_path": ""}
 
-        # 3. 比對各案附近的實價登錄行情與下載公告公文
-        print(f"\n[步驟 3/3] 正在交叉比對各案鄰近實價登錄行情，並同步下載法院公告 PDF (共 {len(court_items)} 筆)...")
+        # 3. P0-6 依「案號 + 標別」合併同一案件（主建物為主列，未保存/共同使用/附屬建物歸入子項）
+        grouped_cases: Dict[tuple, List[Dict[str, Any]]] = {}
+        case_order: List[tuple] = []
+        for it in court_items:
+            key = (it["county"], it["case_no"], it.get("batch_no") or "")
+            if key not in grouped_cases:
+                grouped_cases[key] = []
+                case_order.append(key)
+            grouped_cases[key].append(it)
+
+        print(f"\n[步驟 3/3] 原始公告 {len(court_items)} 筆已依「案號+標別」合併為 {len(case_order)} 件獨立案件，正在下載公告 PDF、擷取關鍵欄位並以單價中位數比對可比實登...")
         combined_records = []
-        last_valid_addr = ""
-        last_valid_court_floor = None
         docs_dir = os.path.join(self.base_dir, "docs")
         os.makedirs(docs_dir, exist_ok=True)
         csrf, token = self.crawler._get_tokens()
+        pdf_details_cache: Dict[str, Dict[str, Any]] = {}
 
-        for idx, item in enumerate(court_items, 1):
-            lvr_match = self.matcher.find_nearby_transactions(item)
+        def _is_sub_addr(addr: str) -> bool:
+            return any(k in (addr or "") for k in ("同上", "共同使用部分", "未保存登記", "未辦保存登記", "共有部分"))
 
-            raw_addr = item["address"]
-            county = item["county"]
-            if "同上" in raw_addr and last_valid_addr:
-                map_url = self.crawler.make_google_map_url(last_valid_addr, county, item["town"])
-            else:
-                map_url = self.crawler.make_google_map_url(raw_addr, county, item["town"])
-                last_valid_addr = raw_addr
+        for idx, case_key in enumerate(case_order, 1):
+            group = grouped_cases[case_key]
+            # 挑選主建物列：優先非子項且建物面積最大者
+            group_sorted = sorted(
+                group,
+                key=lambda x: (1 if _is_sub_addr(x.get("address", "")) else 0, -(float(x.get("building_area") or 0)))
+            )
+            primary = group_sorted[0]
+            subs_raw = group_sorted[1:]
 
-            # 下載法院公告公文 PDF 至 docs/ 資料夾並解析樓高與所在樓層
-            filenm = item.get("doc_filenm", "")
+            raw_addr = primary["address"]
+            county = primary["county"]
+            town = primary.get("town", "")
+            map_url = self.crawler.make_google_map_url(raw_addr, county, town)
+
+            # 下載法院公告公文 PDF 至 docs/ 資料夾並解析樓高與關鍵欄位 (P0-7)
+            filenm = primary.get("doc_filenm", "")
             doc_relative_url = ""
             pdf_save_path = ""
             if filenm:
-                # 建立乾淨的安全檔名，例如 tnd_11508_20163248727.006.pdf
                 safe_name = filenm.strip("/").replace("/", "_")
                 pdf_save_path = os.path.join(docs_dir, safe_name)
-                # 若尚未下載，進行下載
                 if not os.path.exists(pdf_save_path):
                     self.crawler.download_notice_pdf(filenm, pdf_save_path, csrf=csrf, token=token)
-
                 if os.path.exists(pdf_save_path) and os.path.getsize(pdf_save_path) > 500:
                     doc_relative_url = f"docs/{safe_name}"
 
-            court_floor_info = self.crawler.extract_floor_info_from_pdf(
-                pdf_save_path,
-                last_valid_addr if ("同上" in raw_addr and last_valid_addr) else raw_addr
-            )
-            if court_floor_info:
-                last_valid_court_floor = court_floor_info
-            elif "同上" in raw_addr and last_valid_court_floor:
-                court_floor_info = last_valid_court_floor
+            if pdf_save_path and pdf_save_path in pdf_details_cache:
+                pdf_details = pdf_details_cache[pdf_save_path]
+            else:
+                pdf_details = self.crawler.extract_pdf_details(pdf_save_path, raw_addr)
+                if pdf_save_path:
+                    pdf_details_cache[pdf_save_path] = pdf_details
+
+            court_floor_info = self.crawler.extract_floor_info_from_pdf(pdf_save_path, raw_addr)
+            btype_cat = self.crawler.classify_court_type(raw_addr, court_floor_info)
+
+            # 計算主建物坪數與持分有效坪數 (P0-1, P0-6: 僅計主建物坪數，子項另行標示)
+            building_ping = float(primary.get("building_ping") or 0.0)
+            if building_ping <= 0 and pdf_details.get("building_ping_pdf", 0) > 0:
+                building_ping = float(pdf_details["building_ping_pdf"])
+            share_ratio = float(pdf_details.get("share_ratio") or 1.0)
+            is_share = bool(pdf_details.get("is_share"))
+            effective_ping = round(building_ping * share_ratio, 2) if building_ping > 0 else 0.0
+
+            # 組織同案子項 (未保存登記、共同使用部分、附屬建物等)
+            sub_items = []
+            for s in subs_raw:
+                s_ping = float(s.get("building_ping") or 0.0)
+                sub_items.append({
+                    "address": s.get("address", ""),
+                    "building_ping": round(s_ping, 2) if s_ping > 0 else None,
+                })
+
+            # 傳入完整規格欄位進行可比實價登錄單價比對 (P0-1 ~ P0-4)
+            enriched_court = dict(primary)
+            enriched_court.update({
+                "building_ping": building_ping,
+                "effective_ping": effective_ping,
+                "share_ratio": share_ratio,
+                "is_share": is_share,
+                "btype_cat": btype_cat,
+            })
+            lvr_match = self.matcher.find_nearby_transactions(enriched_court, limit=5)
 
             # 同時在 Google 地圖畫面上標示【法拍屋】與【鄰近實價登錄】兩點
-            court_clean_addr = self.crawler.clean_court_address(last_valid_addr if "同上" in raw_addr and last_valid_addr else raw_addr, county, item["town"])
-            lvr_clean_addr = self.matcher.clean_lvr_address(lvr_match["lvr_address"], lvr_match["lvr_county"])
+            court_clean_addr = self.crawler.clean_court_address(raw_addr, county, town)
+            lvr_clean_addr = self.matcher.clean_lvr_address(lvr_match["lvr_address"], lvr_match["lvr_county"]) if lvr_match.get("lvr_map_url") else ""
             if court_clean_addr and lvr_clean_addr:
                 compare_map_url = f"https://www.google.com/maps/dir/?api=1&origin={urllib.parse.quote(court_clean_addr)}&destination={urllib.parse.quote(lvr_clean_addr)}&travelmode=walking"
             else:
-                compare_map_url = map_url
+                compare_map_url = ""
+
+            court_unit_price = lvr_match.get("court_unit_price")
+            if court_unit_price is None and effective_ping > 0 and primary["price"] > 0:
+                court_unit_price = round((primary["price"] / effective_ping) / 10000.0, 2)
 
             combined = {
                 # --- 【法拍資料區塊】(依序: 縣市 -> 住址 -> 法拍價格) ---
-                "court_county": item["county"],
-                "court_address": item["address"],
-                "court_price": item["price"],
-                "court_price_str": item["price_str"],
+                "court_county": county,
+                "court_town": town,
+                "court_address": raw_addr,
+                "court_price": primary["price"],
+                "court_price_str": primary["price_str"],
+                "court_unit_price": court_unit_price,
+                "court_building_ping": round(building_ping, 2) if building_ping > 0 else None,
+                "court_effective_ping": effective_ping if effective_ping > 0 else None,
+                "court_share_text": pdf_details.get("share_text", "全部"),
+                "court_is_share": is_share,
+                "court_btype_cat": btype_cat,
+                "court_deposit": pdf_details.get("deposit"),
+                "court_deposit_str": pdf_details.get("deposit_str", "—"),
+                "court_bid_time": pdf_details.get("bid_time", "—"),
+                "court_usage_summary": pdf_details.get("usage_summary", "公告未載明"),
+                "court_preemption": pdf_details.get("preemption_note", "公告未載明"),
                 # 法拍補充
-                "court_round": item["sale_round"],
-                "court_date": item["sale_date"],
-                "court_case_no": item["case_no"],
-                "court_court_name": item["court_name"],
-                "court_check": item["check_status"],
+                "court_round": primary["sale_round"],
+                "court_date": primary["sale_date"],
+                "court_date_iso": primary.get("sale_date_iso", ""),
+                "court_case_no": primary["case_no"],
+                "court_batch_no": primary.get("batch_no", ""),
+                "court_court_name": primary["court_name"],
+                "court_check": primary["check_status"],
                 "court_floor_info": court_floor_info,
+                "sub_items": sub_items,
                 "doc_filenm": filenm,
                 "doc_url": doc_relative_url,
                 "google_map_url": map_url,
@@ -155,20 +215,38 @@ class DailyCourtLvrRunner:
                 "lvr_address": lvr_match["lvr_address"],
                 "lvr_price": lvr_match["lvr_price"],
                 "lvr_price_str": lvr_match["lvr_price_str"],
-                # 實登補充
                 "lvr_unit_price": lvr_match["lvr_unit_price"],
+                "lvr_median_unit_price": lvr_match.get("lvr_median_unit_price"),
+                "lvr_q1_unit_price": lvr_match.get("lvr_q1_unit_price"),
+                "lvr_q3_unit_price": lvr_match.get("lvr_q3_unit_price"),
                 "lvr_deal_date": lvr_match["lvr_deal_date"],
+                "lvr_months_ago": lvr_match.get("lvr_months_ago"),
+                "lvr_is_old": lvr_match.get("lvr_is_old", False),
                 "lvr_building_type": lvr_match["lvr_building_type"],
+                "lvr_building_ping": lvr_match.get("lvr_building_ping"),
+                "lvr_age_years": lvr_match.get("lvr_age_years"),
+                "lvr_layout": lvr_match.get("lvr_layout", ""),
+                "lvr_includes_parking": lvr_match.get("lvr_includes_parking", False),
                 "lvr_floor_info": lvr_match.get("lvr_floor_info"),
                 "lvr_match_type": lvr_match["match_type"],
+                "comparable_status": lvr_match.get("comparable_status", "no_match"),
+                "sample_count": lvr_match.get("sample_count", 0),
+                "discount_main": lvr_match.get("discount_main"),
+                "discount_low": lvr_match.get("discount_low"),
+                "discount_high": lvr_match.get("discount_high"),
                 "lvr_diff_analysis": lvr_match["diff_analysis"],
+                "comparable_list": lvr_match.get("comparable_list", []),
                 "lvr_map_url": lvr_match.get("lvr_map_url", ""),
                 "compare_map_url": compare_map_url
             }
             combined_records.append(combined)
 
-            if idx % 10 == 0 or idx == len(court_items):
-                print(f"  -> 已比對並處理 {idx}/{len(court_items)} 筆法拍物件...")
+            if idx % 10 == 0 or idx == len(case_order):
+                print(f"  -> 已比對並處理 {idx}/{len(case_order)} 件獨立案件...")
+
+        # P0-9: 預設依投標日期升冪排序 (最近投標者在前)
+        combined_records.sort(key=lambda r: (r.get("court_date_iso") or "9999-99-99", r.get("court_case_no") or ""))
+        lvr_meta = self.matcher.get_lvr_date_range(["臺南市", "高雄市"])
 
         # 4. 產出現代化 HTML 雙欄視覺化報告 (內嵌完整比對資料，右上方保留 Excel 與 CSV 隨選下載按鈕)
         html_dated_path = os.path.join(self.output_dir, f"法拍與實價登錄比對儀表板_{today_str}.html")
@@ -212,7 +290,7 @@ class DailyCourtLvrRunner:
         if os.path.exists(r"c:\download"):
             target_paths.append(root_html_path)
 
-        self._export_html(combined_records, now_display, target_paths)
+        self._export_html(combined_records, now_display, target_paths, lvr_meta=lvr_meta)
         print(f"[OK] 成功更新網頁版比對系統: {root_html_path} 與 {index_html_path}")
         print("     (依指示不預先生成 Excel 與 CSV 實體檔案，已在網頁右上方保留獨立下載按鍵，有需要時點擊即可立即下載)")
 
@@ -352,9 +430,16 @@ class DailyCourtLvrRunner:
         except Exception as e:
             print(f"[Excel 匯出失敗]: {e}")
 
-    def _export_html(self, records: List[Dict[str, Any]], update_time: str, paths: List[str]):
-        """產出專業優雅的 HTML 雙欄相鄰對照報表"""
+    def _export_html(self, records: List[Dict[str, Any]], update_time: str, paths: List[str], lvr_meta: Dict[str, Any] = None):
+        """產出專業優雅的 HTML 雙欄相鄰對照報表（符合專家規格書 P0 + P1 規範）"""
         records_json = json.dumps(records, ensure_ascii=False)
+        if lvr_meta is None:
+            lvr_meta = {"min_roc": "113/09", "max_roc": "114/04", "max_roc_zh": "114年04月", "is_stale": True, "months_lag": 20}
+        lvr_period_str = f"{lvr_meta.get('min_roc', '—')}～{lvr_meta.get('max_roc', '—')}"
+        stale_badge_html = (
+            f'<span class="stale-pill">⚠️ 實登資料非即時，最新成交為 {lvr_meta.get("max_roc_zh", "—")}（距今約 {lvr_meta.get("months_lag", "?")} 個月）</span>'
+            if lvr_meta.get("is_stale") else ""
+        )
 
         html_template = f"""<!DOCTYPE html>
 <html lang="zh-TW">
@@ -1009,16 +1094,278 @@ class DailyCourtLvrRunner:
             }}
             .b3d-canvas-wrap {{ height: 225px; }}
         }}
+
+        /* 專家規格 P0/P1 新增樣式 */
+        .stale-pill {{
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            background: rgba(245, 158, 11, 0.22);
+            color: #fde68a;
+            border: 1px solid rgba(251, 191, 36, 0.55);
+            padding: 2px 9px;
+            border-radius: 999px;
+            font-size: 12px;
+            font-weight: 700;
+            margin-left: 6px;
+        }}
+        .kpi-scope {{
+            font-size: 11px;
+            color: #64748b;
+            font-weight: 600;
+            margin-top: 2px;
+        }}
+        .filter-section {{
+            position: sticky;
+            top: max(6px, env(safe-area-inset-top));
+            z-index: 40;
+            box-shadow: 0 4px 12px rgba(15, 23, 42, 0.08);
+        }}
+        .btn-clear-filter {{
+            padding: 8px 14px;
+            min-height: 44px;
+            border-radius: 10px;
+            border: 1px solid #cbd5e1;
+            background: #f8fafc;
+            color: #475569;
+            font-size: 15px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+        }}
+        .btn-clear-filter:hover {{
+            background: #e2e8f0;
+            color: #0f172a;
+        }}
+        .expired-toggle {{
+            display: inline-flex;
+            align-items: center;
+            gap: 6px;
+            font-size: 15px;
+            font-weight: 600;
+            color: #475569;
+            cursor: pointer;
+            user-select: none;
+        }}
+        .expired-toggle input {{
+            width: 18px !important;
+            min-height: 18px !important;
+            height: 18px;
+            margin: 0;
+        }}
+        .badge-today {{
+            background: #dc2626;
+            color: #ffffff;
+            font-size: 12px;
+            font-weight: 800;
+            padding: 2px 8px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }}
+        .badge-days {{
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fcd34d;
+            font-size: 12px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }}
+        .badge-expired {{
+            background: #e2e8f0;
+            color: #64748b;
+            font-size: 12px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 999px;
+            white-space: nowrap;
+        }}
+        .badge-btype {{
+            background: #f1f5f9;
+            color: #334155;
+            border: 1px solid #cbd5e1;
+            font-size: 12px;
+            font-weight: 700;
+            padding: 2px 8px;
+            border-radius: 6px;
+            white-space: nowrap;
+        }}
+        .unit-price-sub {{
+            font-size: 13px;
+            font-weight: 700;
+            opacity: 0.9;
+            margin-left: 6px;
+        }}
+        .risk-box {{
+            margin-top: 8px;
+            padding: 7px 10px;
+            border-radius: 8px;
+            background: #fffbeb;
+            border: 1px solid #fde68a;
+            font-size: 12px;
+            color: #92400e;
+            line-height: 1.45;
+        }}
+        .sub-items-box {{
+            margin-top: 8px;
+            padding: 7px 10px;
+            border-radius: 8px;
+            background: #f8fafc;
+            border: 1px dashed #cbd5e1;
+            font-size: 12px;
+            color: #475569;
+        }}
+        .sub-items-box summary {{
+            cursor: pointer;
+            font-weight: 700;
+            color: #334155;
+        }}
+        .sub-items-box ul {{
+            margin: 6px 0 0 18px;
+            padding: 0;
+        }}
+        .sub-items-box li {{
+            margin-bottom: 3px;
+        }}
+        .discount-pill {{
+            display: inline-flex;
+            align-items: center;
+            gap: 5px;
+            font-size: 13px;
+            font-weight: 800;
+            padding: 4px 10px;
+            border-radius: 8px;
+        }}
+        .discount-good {{
+            background: #dcfce7;
+            color: #166534;
+            border: 1px solid #86efac;
+        }}
+        .discount-neutral {{
+            background: #f1f5f9;
+            color: #334155;
+            border: 1px solid #cbd5e1;
+        }}
+        .discount-warn {{
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fcd34d;
+        }}
+        .discount-muted {{
+            background: #f1f5f9;
+            color: #64748b;
+            border: 1px dashed #cbd5e1;
+        }}
+        .comp-list {{
+            margin-top: 10px;
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }}
+        .comp-item {{
+            padding: 8px 10px;
+            border-radius: 8px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            font-size: 12px;
+            line-height: 1.45;
+        }}
+        .comp-item-top {{
+            display: flex;
+            justify-content: space-between;
+            align-items: baseline;
+            gap: 8px;
+            flex-wrap: wrap;
+        }}
+        .comp-addr {{
+            font-weight: 700;
+            color: #0f172a;
+        }}
+        .comp-price {{
+            font-weight: 800;
+            color: #0369a1;
+            white-space: nowrap;
+        }}
+        .comp-meta {{
+            margin-top: 3px;
+            color: #475569;
+            display: flex;
+            gap: 8px;
+            flex-wrap: wrap;
+            align-items: center;
+        }}
+        .tag-old {{
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fcd34d;
+            padding: 0 5px;
+            border-radius: 4px;
+            font-size: 11px;
+            font-weight: 700;
+        }}
+        .site-footer {{
+            margin-top: 28px;
+            padding: 20px 24px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 14px;
+            font-size: 13px;
+            color: #475569;
+            line-height: 1.7;
+        }}
+        .site-footer h3 {{
+            font-size: 14px;
+            font-weight: 800;
+            color: #0f172a;
+            margin-bottom: 8px;
+        }}
+        .site-footer ul {{
+            margin: 6px 0 10px 18px;
+        }}
+        .disclaimer-box {{
+            margin-top: 10px;
+            padding: 10px 14px;
+            border-radius: 10px;
+            background: #fef2f2;
+            border: 1px solid #fecaca;
+            color: #991b1b;
+            font-weight: 700;
+        }}
+        #backToTopBtn {{
+            position: fixed;
+            left: max(18px, env(safe-area-inset-left));
+            bottom: max(18px, env(safe-area-inset-bottom));
+            z-index: 1100;
+            display: none;
+            padding: 10px 14px;
+            min-height: 44px;
+            border-radius: 999px;
+            border: 1px solid #cbd5e1;
+            background: rgba(255, 255, 255, 0.94);
+            color: #0f172a;
+            font-size: 13px;
+            font-weight: 800;
+            cursor: pointer;
+            box-shadow: 0 6px 16px rgba(15, 23, 42, 0.16);
+        }}
+        #backToTopBtn:hover {{
+            background: #0f172a;
+            color: #ffffff;
+        }}
     </style>
 </head>
 <body>
     <div class="container">
         <div id="offlineBanner" class="offline-banner">📡 目前處於離線模式，正顯示本機快取之最新比對資料</div>
-        <!-- 頂部資訊列 -->
+        <!-- 頂部資訊列 (P0-8: 同時標示法拍更新時間與實登資料起訖期間) -->
         <div class="header">
             <div class="header-title">
                 <h1>⚖️ 臺南市 × 高雄市【法拍屋 × 實價登錄】鄰近成交比對系統</h1>
-                <p>每日自動爬取臺南地院、高雄地院、橋頭地院拍賣公告，比對同地段實價登錄成交行情 ｜ 更新時間: {update_time}</p>
+                <p>
+                    法拍公告更新：{update_time} ｜ 實登資料期間：{lvr_period_str}
+                    {stale_badge_html}
+                </p>
             </div>
             <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
                 <button type="button" onclick="exportExcel()" style="padding: 10px 16px; min-height: 44px; background: #059669; color: white; border: none; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
@@ -1030,43 +1377,68 @@ class DailyCourtLvrRunner:
             </div>
         </div>
 
-        <!-- 數據統計區 -->
+        <!-- 數據統計區 (P0-5: 嚴格定義並隨篩選即時重算) -->
         <div class="stats-bar">
             <div class="stat-card">
-                <div class="label">南高待拍法拍物件數</div>
-                <div class="val" id="totalCount">{len(records)} 筆</div>
+                <div class="label">待拍案件數（依案號合併）</div>
+                <div class="val" id="totalCount">{len(records)} 件</div>
+                <div class="kpi-scope" id="kpiScope">全站待拍範圍</div>
             </div>
             <div class="stat-card">
-                <div class="label">涵蓋直轄市</div>
-                <div class="val" id="countyCount">臺南市 / 高雄市</div>
+                <div class="label">有可比實登比例</div>
+                <div class="val" id="comparableRate" style="color: #0284c7;">計算中...</div>
+                <div class="kpi-scope" id="comparableDetail">同型態・坪數±30%</div>
             </div>
             <div class="stat-card">
-                <div class="label">實價登錄精準對應率</div>
-                <div class="val">100%</div>
+                <div class="label">折數中位數（單價比）</div>
+                <div class="val" id="medianDiscount" style="color: #dc2626;">計算中...</div>
+                <div class="kpi-scope" id="medianSample">排除異常與樣本不足</div>
             </div>
             <div class="stat-card">
-                <div class="label">平均法拍折數</div>
-                <div class="val" id="avgDiscount" style="color: #dc2626;">計算中...</div>
+                <div class="label">近期開標（今日 / 7日內）</div>
+                <div class="val" id="upcomingCount" style="color: #b45309;">計算中...</div>
+                <div class="kpi-scope" id="expiredSummary">預設隱藏已截止案件</div>
             </div>
         </div>
 
-        <!-- 篩選列 -->
+        <!-- 篩選與排序列 (P0-9 + P1: 行政區、點交、排序、清除篩選、URL同步) -->
         <div class="filter-section">
             <div class="filter-selects">
-                <select id="countyFilter" onchange="renderTable()">
+                <select id="countyFilter" onchange="onCountyChange()" aria-label="篩選縣市">
                     <option value="">全部直轄市 (臺南+高雄)</option>
                 </select>
-                <select id="roundFilter" onchange="renderTable()">
+                <select id="townFilter" onchange="renderTable(true)" aria-label="篩選行政區">
+                    <option value="">全部行政區</option>
+                </select>
+                <select id="roundFilter" onchange="renderTable(true)" aria-label="篩選拍次">
                     <option value="">全部拍次</option>
                     <option value="第1拍">第 1 拍</option>
                     <option value="第2拍">第 2 拍</option>
                     <option value="第3拍">第 3 拍</option>
                     <option value="第4拍">第 4 拍</option>
                 </select>
+                <select id="checkFilter" onchange="renderTable(true)" aria-label="篩選點交狀態">
+                    <option value="">全部點交狀態</option>
+                    <option value="點交">點交</option>
+                    <option value="不點交">不點交</option>
+                    <option value="部份點交">部份點交</option>
+                </select>
+                <select id="sortFilter" onchange="renderTable(true)" aria-label="排序方式">
+                    <option value="date_asc">排序：投標日近→遠</option>
+                    <option value="date_desc">排序：投標日遠→近</option>
+                    <option value="price_asc">排序：底價低→高</option>
+                    <option value="unit_asc">排序：法拍單價低→高</option>
+                    <option value="discount_asc">排序：折數低→高</option>
+                </select>
             </div>
             <div class="filter-search">
                 <label for="searchInput">🔍 快速篩選：</label>
-                <input type="text" id="searchInput" placeholder="輸入地址、路名、行政區或案號..." oninput="renderTable()">
+                <input type="text" id="searchInput" placeholder="輸入地址、路名、行政區或案號..." oninput="renderTable(true)">
+                <button type="button" class="btn-clear-filter" onclick="clearAllFilters()">✕ 清除</button>
+                <label class="expired-toggle" title="勾選後可一併檢視投標日已過之案件">
+                    <input type="checkbox" id="showExpiredToggle" onchange="renderTable(true)">
+                    <span id="expiredToggleLabel">顯示已截止</span>
+                </label>
             </div>
         </div>
 
@@ -1075,8 +1447,8 @@ class DailyCourtLvrRunner:
             <table class="comparison-table">
                 <thead>
                     <tr>
-                        <th class="th-court">🏛️ 【第一欄】司法院法拍屋資訊 (縣市 ➔ 住址 ➔ 法拍底價)</th>
-                        <th class="th-lvr">🏡 【第二欄】鄰近實價登錄成交資訊 (縣市 ➔ 住址 ➔ 實登價格)</th>
+                        <th class="th-court">🏛️ 【第一欄】司法院法拍案件（縣市 ➔ 住址 ➔ 底價／單價／保證金）</th>
+                        <th class="th-lvr">🏡 【第二欄】同型態可比實價登錄（單價中位數折數區間 ➔ 3–5 筆明細）</th>
                     </tr>
                 </thead>
                 <tbody id="tableBody">
@@ -1084,7 +1456,23 @@ class DailyCourtLvrRunner:
                 </tbody>
             </table>
         </div>
+
+        <!-- 頁尾揭露：資料來源、比對方法與免責聲明 (B7 / P1) -->
+        <footer class="site-footer" aria-label="資料來源與免責聲明">
+            <h3>📌 比對方法、資料來源與揭露說明</h3>
+            <ul>
+                <li><strong>資料來源</strong>：法拍公告取自「司法院法拍屋查詢系統（臺南、高雄、橋頭地方法院）」，實價登錄取自「內政部不動產交易實價查詢服務網 Open Data（期間：{lvr_period_str}）」。系統每日定時自動更新法拍公告。</li>
+                <li><strong>案件合併規則（P0-6）</strong>：以「案號＋標別」為主鍵，主建物為單一主列，同案未保存登記建物、共同使用部分與附屬建物收合於主列子項下，不重複計算筆數與底價。</li>
+                <li><strong>單價折數與可比性規則（P0-1～P0-4）</strong>：法拍單價＝拍賣底價 ÷ 有效建物坪數（持分案以「建物坪數 × 持分比例」計算並標示持分）；實登單價＝扣除可拆分車位價後 ÷ 建物坪數。僅比較「同行政區＋同建物型態（大樓／華廈／公寓／透天）＋坪數差 ±30% 內」之有效成交，並剔除總價低於 10 萬元、日期異常及偏離區域中位數 ±70% 之異常樣本。折數主值＝法拍單價 ÷ 可比實登單價中位數 × 10，並呈現四分位折數區間；樣本不足 3 筆或折數超出 1～15 折者不列入統計。</li>
+            </ul>
+            <div class="disclaimer-box">
+                ⚠️ 免責聲明：本系統所載之實價比對結果、單價與折數區間僅供初步篩選參考，不構成任何投標建議或估價意見。實際法拍權利義務、拍賣底價、保證金、坪數、持分、點交與使用情形，一律以司法院正式公告 PDF 原文為準。
+            </div>
+        </footer>
     </div>
+
+    <!-- 回到頂部按鈕 -->
+    <button type="button" id="backToTopBtn" onclick="window.scrollTo({{top:0, behavior:'smooth'}})" aria-label="回到頂部">↑ 頂部</button>
 
     <!-- 右下方 3D 建物樓層模型浮動視窗 (Non-modal Popover Dialog) -->
     <dialog id="building3dPanel" popover="manual" aria-labelledby="b3dTitle">
@@ -1160,11 +1548,102 @@ class DailyCourtLvrRunner:
         window.addEventListener('online', updateOnlineStatus);
         window.addEventListener('offline', updateOnlineStatus);
 
+        function getTodayIso() {{
+            const now = new Date();
+            const y = now.getFullYear();
+            const m = String(now.getMonth() + 1).padStart(2, '0');
+            const d = String(now.getDate()).padStart(2, '0');
+            return `${{y}}-${{m}}-${{d}}`;
+        }}
+
+        function getDaysDiff(isoDate) {{
+            if (!isoDate) return null;
+            const todayIso = getTodayIso();
+            const t1 = new Date(todayIso + 'T00:00:00');
+            const t2 = new Date(isoDate + 'T00:00:00');
+            if (isNaN(t2.getTime())) return null;
+            return Math.round((t2 - t1) / 86400000);
+        }}
+
+        function populateTownOptions(countySel, selectedTown = '') {{
+            const townSel = document.getElementById('townFilter');
+            if (!townSel) return;
+            const towns = [...new Set(
+                rawData
+                    .filter(r => !countySel || r.court_county === countySel)
+                    .map(r => r.court_town)
+                    .filter(Boolean)
+            )].sort();
+            townSel.innerHTML = '<option value="">全部行政區</option>';
+            towns.forEach(t => {{
+                const opt = document.createElement('option');
+                opt.value = t;
+                opt.innerText = t;
+                townSel.appendChild(opt);
+            }});
+            if (selectedTown && towns.includes(selectedTown)) {{
+                townSel.value = selectedTown;
+            }}
+        }}
+
+        function onCountyChange() {{
+            const countySel = document.getElementById('countyFilter').value;
+            populateTownOptions(countySel, '');
+            renderTable(true);
+        }}
+
+        function clearAllFilters() {{
+            document.getElementById('countyFilter').value = '';
+            populateTownOptions('', '');
+            document.getElementById('roundFilter').value = '';
+            document.getElementById('checkFilter').value = '';
+            document.getElementById('sortFilter').value = 'date_asc';
+            document.getElementById('searchInput').value = '';
+            document.getElementById('showExpiredToggle').checked = false;
+            renderTable(true);
+        }}
+
+        function syncUrlParams() {{
+            if (location.protocol === 'file:') return;
+            const params = new URLSearchParams();
+            const pairs = [
+                ['county', document.getElementById('countyFilter').value],
+                ['town', document.getElementById('townFilter').value],
+                ['round', document.getElementById('roundFilter').value],
+                ['check', document.getElementById('checkFilter').value],
+                ['sort', document.getElementById('sortFilter').value],
+                ['q', document.getElementById('searchInput').value.trim()],
+                ['expired', document.getElementById('showExpiredToggle').checked ? '1' : '']
+            ];
+            pairs.forEach(([k, v]) => {{
+                if (v && !(k === 'sort' && v === 'date_asc')) params.set(k, v);
+            }});
+            const qs = params.toString();
+            const newUrl = qs ? `${{location.pathname}}?${{qs}}` : location.pathname;
+            try {{ history.replaceState(null, '', newUrl); }} catch (e) {{}}
+        }}
+
+        function restoreUrlParams() {{
+            const params = new URLSearchParams(location.search);
+            const c = params.get('county') || '';
+            const t = params.get('town') || '';
+            if (c) document.getElementById('countyFilter').value = c;
+            populateTownOptions(c, t);
+            if (params.get('round')) document.getElementById('roundFilter').value = params.get('round');
+            if (params.get('check')) document.getElementById('checkFilter').value = params.get('check');
+            if (params.get('sort')) document.getElementById('sortFilter').value = params.get('sort');
+            if (params.get('q')) document.getElementById('searchInput').value = params.get('q');
+            if (params.get('expired') === '1') document.getElementById('showExpiredToggle').checked = true;
+        }}
+
+        window.addEventListener('scroll', () => {{
+            const btn = document.getElementById('backToTopBtn');
+            if (btn) btn.style.display = window.scrollY > 360 ? 'inline-flex' : 'none';
+        }});
+
         function init() {{
             updateOnlineStatus();
             const counties = [...new Set(rawData.map(r => r.court_county).filter(Boolean))];
-            document.getElementById('countyCount').innerText = counties.length + ' 個縣市';
-
             const select = document.getElementById('countyFilter');
             counties.forEach(c => {{
                 const opt = document.createElement('option');
@@ -1173,62 +1652,145 @@ class DailyCourtLvrRunner:
                 select.appendChild(opt);
             }});
 
-            // 計算平均法拍折數（排除異常極端值）
-            const validRatios = rawData
-                .filter(r => r.court_price > 0 && r.lvr_price > 0 && (r.court_price / r.lvr_price) <= 2.0)
-                .map(r => (r.court_price / r.lvr_price) * 10);
-            const avgEl = document.getElementById('avgDiscount');
-            if (avgEl) {{
-                if (validRatios.length > 0) {{
-                    const avg = validRatios.reduce((a, b) => a + b, 0) / validRatios.length;
-                    avgEl.innerText = avg.toFixed(1) + ' 折';
-                }} else {{
-                    avgEl.innerText = '—';
-                }}
-            }}
-
+            restoreUrlParams();
             setup3dInteractions();
-            renderTable();
+            renderTable(false);
 
-            // 頁面載入後若有含樓高資料之物件，自動預載第一筆至右下方 3D 建物視窗
+            // P1 / T10: 載入頁面不自動彈出 3D 視窗，改為顯示「開啟3D模型」按鈕，點擊才開啟
             const firstIdx = currentFiltered.findIndex(r => r.court_floor_info || r.lvr_floor_info);
             if (firstIdx !== -1) {{
-                const firstRec = currentFiltered[firstIdx];
-                const initMode = firstRec.court_floor_info ? 'court' : 'lvr';
-                if (window.innerWidth >= 768) {{
-                    show3dForRecord(firstIdx, initMode);
-                }} else {{
-                    current3dRecord = firstRec;
-                    current3dMode = initMode;
-                    selectedRecordIndex = firstIdx;
-                    document.getElementById('building3dLauncher').style.display = 'inline-flex';
-                }}
+                current3dRecord = currentFiltered[firstIdx];
+                current3dMode = current3dRecord.court_floor_info ? 'court' : 'lvr';
+                selectedRecordIndex = -1;
+                document.getElementById('building3dLauncher').style.display = 'inline-flex';
             }}
         }}
 
-        function renderTable() {{
-            const kw = document.getElementById('searchInput').value.trim().toLowerCase();
-            const countySel = document.getElementById('countyFilter').value;
-            const roundSel = document.getElementById('roundFilter').value;
+        function updateKpis(activeList, expiredCount) {{
+            const total = activeList.length;
+            const compOk = activeList.filter(r => r.comparable_status === 'ok');
+            const validDiscounts = compOk.map(r => r.discount_main).filter(v => typeof v === 'number' && v >= 1 && v <= 15).sort((a, b) => a - b);
 
-            const filtered = rawData.filter(r => {{
+            document.getElementById('totalCount').innerText = `${{total}} 件`;
+
+            const scopeParts = [];
+            const cSel = document.getElementById('countyFilter').value;
+            const tSel = document.getElementById('townFilter').value;
+            const rSel = document.getElementById('roundFilter').value;
+            const kSel = document.getElementById('checkFilter').value;
+            const kw = document.getElementById('searchInput').value.trim();
+            if (cSel) scopeParts.push(cSel);
+            if (tSel) scopeParts.push(tSel);
+            if (rSel) scopeParts.push(rSel);
+            if (kSel) scopeParts.push(kSel);
+            if (kw) scopeParts.push(`「${{kw}}」`);
+            document.getElementById('kpiScope').innerText = scopeParts.length ? scopeParts.join('・') : '全站待拍範圍';
+
+            const rateEl = document.getElementById('comparableRate');
+            const rateDetail = document.getElementById('comparableDetail');
+            if (total > 0) {{
+                const pct = ((compOk.length / total) * 100).toFixed(1);
+                rateEl.innerText = `${{pct}}%`;
+                rateDetail.innerText = `可比 ${{compOk.length}} / ${{total}} 件（樣本≥3筆）`;
+            }} else {{
+                rateEl.innerText = '—';
+                rateDetail.innerText = '無符合案件';
+            }}
+
+            const medEl = document.getElementById('medianDiscount');
+            const medSample = document.getElementById('medianSample');
+            if (validDiscounts.length > 0) {{
+                const mid = Math.floor(validDiscounts.length / 2);
+                const med = validDiscounts.length % 2 === 0
+                    ? (validDiscounts[mid - 1] + validDiscounts[mid]) / 2
+                    : validDiscounts[mid];
+                medEl.innerText = `${{med.toFixed(1)}} 折`;
+                medSample.innerText = `中位數（有效樣本 n=${{validDiscounts.length}}）`;
+            }} else {{
+                medEl.innerText = '—';
+                medSample.innerText = '尚無有效可比樣本';
+            }}
+
+            let todayCnt = 0, weekCnt = 0;
+            activeList.forEach(r => {{
+                const d = getDaysDiff(r.court_date_iso);
+                if (d === 0) todayCnt++;
+                if (d !== null && d >= 0 && d <= 7) weekCnt++;
+            }});
+            document.getElementById('upcomingCount').innerText = `${{todayCnt}} 件 / ${{weekCnt}} 件`;
+            document.getElementById('expiredSummary').innerText = expiredCount > 0 ? `另有 ${{expiredCount}} 件已截止` : '無已截止案件';
+            const expLabel = document.getElementById('expiredToggleLabel');
+            if (expLabel) expLabel.innerText = `顯示已截止 (${{expiredCount}})`;
+        }}
+
+        function renderTable(syncUrl = false) {{
+            if (syncUrl) syncUrlParams();
+            const kw = document.getElementById('searchInput').value.trim().toLowerCase().replace(/台/g, '臺').replace(/巿/g, '市');
+            const countySel = document.getElementById('countyFilter').value;
+            const townSel = document.getElementById('townFilter').value;
+            const roundSel = document.getElementById('roundFilter').value;
+            const checkSel = document.getElementById('checkFilter').value;
+            const sortSel = document.getElementById('sortFilter').value;
+            const showExpired = document.getElementById('showExpiredToggle').checked;
+
+            let expiredCount = 0;
+            const matchedBase = rawData.filter(r => {{
                 if (countySel && r.court_county !== countySel) return false;
+                if (townSel && r.court_town !== townSel) return false;
                 if (roundSel && r.court_round !== roundSel) return false;
+                if (checkSel) {{
+                    const st = r.court_check || '';
+                    if (checkSel === '點交' && st !== '點交') return false;
+                    if (checkSel === '不點交' && !st.includes('不點交')) return false;
+                    if (checkSel === '部份點交' && !st.includes('部')) return false;
+                }}
                 if (kw) {{
-                    const fullText = (r.court_county + r.court_address + r.court_case_no + r.lvr_address).toLowerCase();
+                    const subText = (r.sub_items || []).map(s => s.address).join(' ');
+                    const fullText = (r.court_county + r.court_town + r.court_address + r.court_case_no + r.lvr_address + subText)
+                        .toLowerCase().replace(/台/g, '臺').replace(/巿/g, '市');
                     if (!fullText.includes(kw)) return false;
+                }}
+                const diffDays = getDaysDiff(r.court_date_iso);
+                if (diffDays !== null && diffDays < 0) {{
+                    expiredCount++;
+                    if (!showExpired) return false;
                 }}
                 return true;
             }});
-            currentFiltered = filtered;
 
-            document.getElementById('totalCount').innerText = filtered.length + ' 筆';
+            // P0-9 排序邏輯（折數排序時，異常與樣本不足永遠排最後）
+            const filtered = [...matchedBase].sort((a, b) => {{
+                if (sortSel === 'date_asc') {{
+                    return (a.court_date_iso || '9999-99-99').localeCompare(b.court_date_iso || '9999-99-99');
+                }}
+                if (sortSel === 'date_desc') {{
+                    return (b.court_date_iso || '0000-00-00').localeCompare(a.court_date_iso || '0000-00-00');
+                }}
+                if (sortSel === 'price_asc') {{
+                    return (a.court_price || 1e15) - (b.court_price || 1e15);
+                }}
+                if (sortSel === 'unit_asc') {{
+                    return (a.court_unit_price || 1e9) - (b.court_unit_price || 1e9);
+                }}
+                if (sortSel === 'discount_asc') {{
+                    const aValid = a.comparable_status === 'ok' && typeof a.discount_main === 'number';
+                    const bValid = b.comparable_status === 'ok' && typeof b.discount_main === 'number';
+                    if (aValid && !bValid) return -1;
+                    if (!aValid && bValid) return 1;
+                    if (aValid && bValid) return a.discount_main - b.discount_main;
+                    return (a.court_date_iso || '9999-99-99').localeCompare(b.court_date_iso || '9999-99-99');
+                }}
+                return 0;
+            }});
+
+            currentFiltered = filtered;
+            updateKpis(filtered, expiredCount);
 
             const tbody = document.getElementById('tableBody');
             tbody.innerHTML = '';
 
             if (filtered.length === 0) {{
-                tbody.innerHTML = '<tr><td colspan="2" style="text-align:center; padding: 40px; color:#64748b;">查無符合篩選條件的物件</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="2" style="text-align:center; padding: 40px; color:#64748b;">查無符合篩選條件的待拍案件，可點擊「✕ 清除」重置條件。</td></tr>';
                 return;
             }}
 
@@ -1236,45 +1798,152 @@ class DailyCourtLvrRunner:
                 const tr = document.createElement('tr');
                 const docUrl = r.doc_url || '';
                 const caseNo = r.court_case_no || '案號未明';
+                const batchTag = r.court_batch_no ? ` (${{r.court_batch_no}})` : '';
                 const has3d = Boolean(r.court_floor_info || r.lvr_floor_info);
                 if (has3d) {{
                     tr.className = 'row-has-3d' + (idx === selectedRecordIndex ? ' row-selected' : '');
                     tr.addEventListener('click', (e) => {{
-                        if (e.target.closest('a, button')) return;
+                        if (e.target.closest('a, button, details, summary')) return;
                         const mode = r.court_floor_info ? 'court' : 'lvr';
                         show3dForRecord(idx, mode);
                     }});
                 }}
 
-                let caseNoHtml = '';
-                if (docUrl) {{
-                    caseNoHtml = `<a href="${{docUrl}}" target="_blank" rel="noopener noreferrer" class="meta-tag meta-tag-doc" title="在新分頁開啟司法院公告文件">📄 ${{caseNo}} ↗</a>`;
-                }} else {{
-                    caseNoHtml = `<span class="meta-tag">📂 ${{caseNo}}</span>`;
+                // P0-9 時效徽章
+                const dDiff = getDaysDiff(r.court_date_iso);
+                let timeBadge = '';
+                if (dDiff === 0) {{
+                    timeBadge = '<span class="badge-today">🔥 今日投標</span>';
+                }} else if (dDiff !== null && dDiff > 0) {{
+                    timeBadge = `<span class="badge-days">剩餘 ${{dDiff}} 天</span>`;
+                }} else if (dDiff !== null && dDiff < 0) {{
+                    timeBadge = `<span class="badge-expired">已截止 (${{Math.abs(dDiff)}}天前)</span>`;
                 }}
 
+                const caseNoHtml = docUrl
+                    ? `<a href="${{docUrl}}" target="_blank" rel="noopener noreferrer" class="meta-tag meta-tag-doc" title="在新分頁開啟司法院公告 PDF">📄 ${{caseNo}}${{batchTag}} ↗</a>`
+                    : `<span class="meta-tag">📂 ${{caseNo}}${{batchTag}}</span>`;
+
                 const court3dBtn = r.court_floor_info
-                    ? `<button type="button" class="btn-3d btn-3d-court" onclick="show3dForRecord(${{idx}}, 'court')" title="在右下方視窗檢視法拍建物 3D 立體樓層模型">🏢 ${{r.court_floor_info.summary}} (3D)</button>`
+                    ? `<button type="button" class="btn-3d btn-3d-court" onclick="show3dForRecord(${{idx}}, 'court')" title="開啟法拍建物 3D 樓層模型">🏢 ${{r.court_floor_info.summary}} (3D)</button>`
                     : '';
 
                 const lvr3dBtn = r.lvr_floor_info
-                    ? `<button type="button" class="btn-3d btn-3d-lvr" onclick="show3dForRecord(${{idx}}, 'lvr')" title="在右下方視窗檢視實價登錄建物 3D 立體樓層模型">🏢 ${{r.lvr_floor_info.summary}} (3D)</button>`
+                    ? `<button type="button" class="btn-3d btn-3d-lvr" onclick="show3dForRecord(${{idx}}, 'lvr')" title="開啟實價登錄建物 3D 樓層模型">🏢 ${{r.lvr_floor_info.summary}} (3D)</button>`
                     : '';
 
+                // 法拍單價顯示 (P0-1)
+                const courtUnitHtml = r.court_unit_price
+                    ? `<span class="unit-price-sub">單價 ${{r.court_unit_price}} 萬/坪${{r.court_is_share ? '（持分）' : ''}}</span>`
+                    : '<span class="unit-price-sub">坪數資料不足，無法計算單價</span>';
+
+                // 坪數與持分資訊 (P0-7)
+                const pingStr = r.court_building_ping
+                    ? (r.court_is_share ? `${{r.court_effective_ping}} 坪 (總${{r.court_building_ping}}坪×${{r.court_share_text}})` : `${{r.court_building_ping}} 坪`)
+                    : '—';
+
+                // 風險摘要 (P0-7)
+                const riskLines = [];
+                if (r.court_preemption && r.court_preemption !== '公告未載明') riskLines.push(`優先承買：${{r.court_preemption}}`);
+                if (r.court_usage_summary && r.court_usage_summary !== '公告未載明') riskLines.push(`使用情形：${{r.court_usage_summary}}`);
+                const riskHtml = riskLines.length
+                    ? `<div class="risk-box">⚠️ ${{riskLines.join(' ｜ ')}}</div>`
+                    : '';
+
+                // 同案子項 (P0-6)
+                const subs = r.sub_items || [];
+                const subHtml = subs.length > 0
+                    ? `<details class="sub-items-box"><summary>📎 同案併拍附屬／未保存／共用部分（共 ${{subs.length}} 項，不重複計底價）</summary><ul>${{subs.map(s => `<li>${{s.address}}${{s.building_ping ? `（${{s.building_ping}} 坪）` : ''}}</li>`).join('')}}</ul></details>`
+                    : '';
+
+                // 第二欄：折數與可比狀態徽章 (P0-1 ~ P0-4)
+                let discountClass = 'discount-muted';
+                let discountIcon = 'ℹ️';
+                if (r.comparable_status === 'ok') {{
+                    if (typeof r.discount_main === 'number' && r.discount_main < 10) {{
+                        discountClass = 'discount-good';
+                        discountIcon = '✅';
+                    }} else {{
+                        discountClass = 'discount-neutral';
+                        discountIcon = '📊';
+                    }}
+                }} else if (r.comparable_status === 'abnormal') {{
+                    discountClass = 'discount-warn';
+                    discountIcon = '⚠️';
+                }} else if (r.comparable_status === 'low_sample') {{
+                    discountClass = 'discount-muted';
+                    discountIcon = '📉';
+                }}
+
+                // 第二欄：鄰近 3~5 筆可比成交明細 (P0-4, P0-8)
+                const comps = r.comparable_list || [];
+                function renderCompItem(c) {{
+                    const mAgo = c.months_ago !== null && c.months_ago !== undefined ? `・距今 ${{c.months_ago}} 個月` : '';
+                    const oldTag = c.is_old ? '<span class="tag-old">舊行情</span>' : '';
+                    const ageStr = c.age_years !== null && c.age_years !== undefined ? `屋齡約 ${{c.age_years}} 年` : '屋齡—';
+                    const parkTag = c.includes_parking ? '・含車位' : '';
+                    const layoutTag = c.layout ? `・${{c.layout}}` : '';
+                    return `
+                        <div class="comp-item">
+                            <div class="comp-item-top">
+                                <span class="comp-addr">${{c.address}}</span>
+                                <span class="comp-price">${{c.unit_price}} 萬/坪（總價 NT$ ${{c.total_price_str}}）</span>
+                            </div>
+                            <div class="comp-meta">
+                                <span>🗓️ ${{c.deal_date}}${{mAgo}}</span>
+                                ${{oldTag}}
+                                <span>📐 ${{c.building_ping}} 坪${{parkTag}}</span>
+                                <span>🏗️ ${{ageStr}}</span>
+                                <span>🏢 ${{c.floor_summary}}${{layoutTag}}</span>
+                                ${{c.map_url ? `<a href="${{c.map_url}}" target="_blank" class="btn-link" style="margin-left:auto; font-size:12px;">📍地圖</a>` : ''}}
+                            </div>
+                        </div>
+                    `;
+                }}
+                let compListHtml = '';
+                if (comps.length > 0) {{
+                    const firstTwo = comps.slice(0, 2).map(renderCompItem).join('');
+                    const rest = comps.slice(2);
+                    const restHtml = rest.length > 0
+                        ? `<details class="sub-items-box" style="margin-top:4px;"><summary>展開其餘 ${{rest.length}} 筆鄰近可比成交（共 ${{comps.length}} 筆明細）</summary><div class="comp-list">${{rest.map(renderCompItem).join('')}}</div></details>`
+                        : '';
+                    compListHtml = `<div class="comp-list">${{firstTwo}}${{restHtml}}</div>`;
+                }}
+
+                const lvrSummaryPriceHtml = r.lvr_median_unit_price
+                    ? `<div class="price-box lvr-price-box">
+                           <span class="price-label">可比實登單價中位數（${{r.lvr_match_type}}）</span>
+                           <span class="price-val">${{r.lvr_median_unit_price}} 萬/坪</span>
+                       </div>`
+                    : `<div class="price-box lvr-price-box" style="background:#f8fafc; border-color:#cbd5e1; color:#475569;">
+                           <span class="price-label">可比狀態</span>
+                           <span class="price-val" style="font-size:16px;">${{r.lvr_diff_analysis}}</span>
+                       </div>`;
+
                 tr.innerHTML = `
-                    <!-- 欄位一: 法拍屋資料 -->
+                    <!-- 欄位一: 法拍案件主列 -->
                     <td class="td-court">
-                        <div class="item-row">
+                        <div class="item-row" style="flex-wrap:wrap;">
                             <span class="tag-county">${{r.court_county}}</span>
-                            <span class="address-text">${{r.court_address}}</span>
+                            ${{r.court_town ? `<span class="badge-btype">${{r.court_town}}</span>` : ''}}
+                            <span class="badge-btype">${{r.court_btype_cat || '未分類'}}</span>
+                            ${{timeBadge}}
+                            <span class="address-text" style="width:100%; margin-top:4px;">${{r.court_address}}</span>
                         </div>
                         <div class="price-box court-price-box">
-                            <span class="price-label">法拍底價 (${{r.court_round}})</span>
+                            <div>
+                                <span class="price-label">法拍底價 (${{r.court_round}})</span>
+                                ${{courtUnitHtml}}
+                            </div>
                             <span class="price-val">NT$ ${{r.court_price_str}}</span>
                         </div>
                         <div class="meta-tags">
-                            <span class="meta-tag">📅 拍賣日: ${{r.court_date}}</span>
+                            <span class="meta-tag">💰 保證金: ${{r.court_deposit_str !== '—' ? 'NT$ ' + r.court_deposit_str : '—'}}</span>
+                            <span class="meta-tag">📐 建物: ${{pingStr}}</span>
+                            <span class="meta-tag">⚖️ 持分: ${{r.court_share_text || '全部'}}</span>
+                            <span class="meta-tag">📅 ${{r.court_date}}${{r.court_bid_time && r.court_bid_time !== '—' ? ' ' + r.court_bid_time : ''}}</span>
                             <span class="meta-tag">🏷️ ${{r.court_check}}</span>
+                            <span class="meta-tag">🏛️ ${{r.court_court_name || '—'}}</span>
                             ${{caseNoHtml}}
                             ${{court3dBtn}}
                             <div style="margin-left:auto; display:flex; gap:8px; align-items:center;">
@@ -1282,29 +1951,21 @@ class DailyCourtLvrRunner:
                                 <a href="${{r.google_map_url}}" target="_blank" class="btn-link" title="僅查看法拍屋單點位置">📍 查看地圖</a>
                             </div>
                         </div>
+                        ${{riskHtml}}
+                        ${{subHtml}}
                     </td>
 
-                    <!-- 欄位二: 相鄰顯示 鄰近實價登錄成交資料 -->
+                    <!-- 欄位二: 同型態可比實價登錄與折數區間 -->
                     <td class="td-lvr">
-                        <div class="item-row">
-                            <span class="tag-county" style="background: #0284c7;">${{r.lvr_county}}</span>
-                            <span class="address-text">${{r.lvr_address}}</span>
-                        </div>
-                        <div class="price-box lvr-price-box">
-                            <span class="price-label">實登成交價 (${{r.lvr_deal_date}})</span>
-                            <span class="price-val">NT$ ${{r.lvr_price_str}}</span>
-                        </div>
-                        <div class="meta-tags">
-                            <span class="meta-tag">📐 單價: ${{r.lvr_unit_price}}</span>
-                            <span class="meta-tag">🏠 型態: ${{r.lvr_building_type}}</span>
-                            <span class="meta-tag">🎯 比對: ${{r.lvr_match_type}}</span>
-                            <span class="meta-tag diff-tag">💡 ${{r.lvr_diff_analysis}}</span>
-                            ${{lvr3dBtn}}
-                            <div style="margin-left:auto; display:flex; gap:8px; align-items:center;">
-                                ${{r.compare_map_url ? `<a href="${{r.compare_map_url}}" target="_blank" class="btn-compare" title="在同一個 Google 地圖畫面同時標示法拍屋與實價登錄位置並規劃步行路線">🗺️ 雙點共同標示 ↗</a>` : ''}}
-                                ${{r.lvr_map_url ? `<a href="${{r.lvr_map_url}}" target="_blank" class="btn-link" style="color:#0284c7;" title="僅查看實價登錄單點位置">📍 查看地圖</a>` : ''}}
+                        <div class="item-row" style="justify-content:space-between; flex-wrap:wrap;">
+                            <span class="discount-pill ${{discountClass}}">${{discountIcon}} ${{r.lvr_diff_analysis}}</span>
+                            <div style="display:flex; gap:8px; align-items:center;">
+                                ${{lvr3dBtn}}
+                                ${{r.compare_map_url ? `<a href="${{r.compare_map_url}}" target="_blank" class="btn-compare" title="在同一個 Google 地圖畫面同時標示法拍屋與實價登錄位置">🗺️ 雙點共同標示 ↗</a>` : ''}}
                             </div>
                         </div>
+                        ${{lvrSummaryPriceHtml}}
+                        ${{compListHtml}}
                     </td>
                 `;
                 tbody.appendChild(tr);
@@ -1945,27 +2606,26 @@ class DailyCourtLvrRunner:
 
         function exportExcel() {{
             const headers = [
-                "【法拍】縣市", "【法拍】住址", "【法拍】拍賣底價(元)", "【法拍】拍次", "【法拍】開標日期", "【法拍】案號與法院", "【法拍】點交",
+                "【法拍】縣市", "【法拍】行政區", "【法拍】住址", "【法拍】型態", "【法拍】拍賣底價(元)", "【法拍】保證金(元)", "【法拍】建物坪數", "【法拍】持分", "【法拍】法拍單價(萬/坪)", "【法拍】拍次", "【法拍】投標日期", "【法拍】案號與法院", "【法拍】點交",
                 "|",
-                "【實價登錄】縣市", "【實價登錄】鄰近住址", "【實價登錄】成交價格(元)", "【實價登錄】每坪單價", "【實價登錄】成交年月", "【實價登錄】比對說明", "【行情分析】折數與價差"
+                "【實登】可比狀態", "【實登】可比樣本數", "【實登】單價中位數(萬/坪)", "【實登】單價比折數", "【實登】比對說明與折數區間"
             ];
             const dataRows = [headers];
-            rawData.forEach(r => {{
-                const caseStr = r.court_court_name ? (r.court_court_name + ' ' + (r.court_case_no || '')) : (r.court_case || '');
+            const exportList = currentFiltered.length ? currentFiltered : rawData;
+            exportList.forEach(r => {{
+                const caseStr = r.court_court_name ? (r.court_court_name + ' ' + (r.court_case_no || '')) : (r.court_case_no || '');
                 dataRows.push([
-                    r.court_county, r.court_address, r.court_price_str, r.court_round, r.court_date, caseStr, r.court_check,
+                    r.court_county, r.court_town || '', r.court_address, r.court_btype_cat || '', r.court_price_str, r.court_deposit_str || '—',
+                    r.court_effective_ping || '—', r.court_share_text || '全部', r.court_unit_price || '—', r.court_round, r.court_date, caseStr, r.court_check,
                     "|",
-                    r.lvr_county, r.lvr_address, r.lvr_price_str, r.lvr_unit_price, r.lvr_deal_date, r.lvr_match_type, r.lvr_diff_analysis
+                    r.comparable_status || '', r.sample_count || 0, r.lvr_median_unit_price || '—',
+                    (r.comparable_status === 'ok' && r.discount_main) ? (r.discount_main + ' 折') : '—',
+                    r.lvr_diff_analysis
                 ]);
             }});
 
             if (typeof XLSX !== 'undefined') {{
                 const ws = XLSX.utils.aoa_to_sheet(dataRows);
-                ws['!cols'] = [
-                    {{wch: 10}}, {{wch: 32}}, {{wch: 16}}, {{wch: 10}}, {{wch: 12}}, {{wch: 28}}, {{wch: 10}},
-                    {{wch: 4}},
-                    {{wch: 10}}, {{wch: 30}}, {{wch: 16}}, {{wch: 14}}, {{wch: 12}}, {{wch: 24}}, {{wch: 24}}
-                ];
                 const wb = XLSX.utils.book_new();
                 XLSX.utils.book_append_sheet(wb, ws, "南高法拍與實價比對");
                 const todayStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
@@ -1978,18 +2638,22 @@ class DailyCourtLvrRunner:
 
         function exportCSV() {{
             const headers = [
-                "【法拍】縣市", "【法拍】住址", "【法拍】拍賣底價(元)", "【法拍】拍次", "【法拍】開標日期", "【法拍】案號與法院", "【法拍】點交",
+                "【法拍】縣市", "【法拍】行政區", "【法拍】住址", "【法拍】型態", "【法拍】拍賣底價(元)", "【法拍】保證金(元)", "【法拍】建物坪數", "【法拍】持分", "【法拍】法拍單價(萬/坪)", "【法拍】拍次", "【法拍】投標日期", "【法拍】案號與法院", "【法拍】點交",
                 "|",
-                "【實價登錄】縣市", "【實價登錄】鄰近住址", "【實價登錄】成交價格(元)", "【實價登錄】每坪單價", "【實價登錄】成交年月", "【實價登錄】比對說明", "【行情分析】折數與價差"
+                "【實登】可比狀態", "【實登】可比樣本數", "【實登】單價中位數(萬/坪)", "【實登】單價比折數", "【實登】比對說明與折數區間"
             ];
             let csvContent = "\\uFEFF" + headers.join(",") + "\\n";
-            rawData.forEach(r => {{
-                const caseStr = r.court_court_name ? (r.court_court_name + ' ' + (r.court_case_no || '')) : (r.court_case || '');
+            const exportList = currentFiltered.length ? currentFiltered : rawData;
+            exportList.forEach(r => {{
+                const caseStr = r.court_court_name ? (r.court_court_name + ' ' + (r.court_case_no || '')) : (r.court_case_no || '');
                 const row = [
-                    `"${{r.court_county}}"`, `"${{r.court_address}}"`, `"${{r.court_price_str}}"`, `"${{r.court_round}}"`, `"${{r.court_date}}"`, `"${{caseStr}}"`, `"${{r.court_check}}"`,
-                    `"|"`,
-                    `"${{r.lvr_county}}"`, `"${{r.lvr_address}}"`, `"${{r.lvr_price_str}}"`, `"${{r.lvr_unit_price}}"`, `"${{r.lvr_deal_date}}"`, `"${{r.lvr_match_type}}"`, `"${{r.lvr_diff_analysis}}"`
-                ];
+                    r.court_county, r.court_town || '', r.court_address, r.court_btype_cat || '', r.court_price_str, r.court_deposit_str || '—',
+                    r.court_effective_ping || '—', r.court_share_text || '全部', r.court_unit_price || '—', r.court_round, r.court_date, caseStr, r.court_check,
+                    "|",
+                    r.comparable_status || '', r.sample_count || 0, r.lvr_median_unit_price || '—',
+                    (r.comparable_status === 'ok' && r.discount_main) ? (r.discount_main + ' 折') : '—',
+                    r.lvr_diff_analysis
+                ].map(v => `"${{String(v).replace(/"/g, '""')}}"` );
                 csvContent += row.join(",") + "\\n";
             }});
             const blob = new Blob([csvContent], {{ type: 'text/csv;charset=utf-8;' }});
