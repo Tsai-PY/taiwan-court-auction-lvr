@@ -1097,12 +1097,19 @@
             const totalBelow = Math.max(0, info.basement_floors || 0);
             const totalLevels = totalAbove + totalBelow;
             const targetSet = new Set(info.target_floors || []);
+            const isLowRise = totalAbove <= 4;
 
-            // 根據總樓層數動態調整每層高度與建築寬度，確保 1 層透天到 35 層高樓都美觀居中
+            // 根據總樓層數動態調整每層高度與建築寬度
             const maxH = H * 0.64 * b3dState.zoom;
-            const floorH = Math.min(26 * b3dState.zoom, maxH / Math.max(totalLevels, 3));
-            const bWidth = Math.min(115, Math.max(58, 96 - totalAbove * 1.1)) * b3dState.zoom;
-            const bDepth = bWidth * 0.72;
+            const floorH = isLowRise
+                ? (totalAbove === 1 ? 42 * b3dState.zoom : Math.min(34 * b3dState.zoom, maxH / Math.max(totalLevels, 2.6)))
+                : Math.min(26 * b3dState.zoom, maxH / Math.max(totalLevels, 3));
+            const bWidth = isLowRise
+                ? (totalAbove === 1 ? 112 * b3dState.zoom : 82 * b3dState.zoom)
+                : Math.min(115, Math.max(58, 96 - totalAbove * 1.1)) * b3dState.zoom;
+            const bDepth = isLowRise
+                ? (totalAbove === 1 ? 84 * b3dState.zoom : 75 * b3dState.zoom)
+                : bWidth * 0.72;
 
             const cosY = Math.cos(b3dState.yaw);
             const sinY = Math.sin(b3dState.yaw);
@@ -1111,8 +1118,10 @@
 
             // 將 3D 世界座標 (x, y向上, z) 投影到 2D 畫布
             const centerX = W * 0.45;
-            const midYWorld = ((totalAbove - totalBelow) * 0.5) * floorH;
-            const centerY = H * 0.54;
+            const midYWorld = isLowRise
+                ? ((totalAbove === 1 ? 0.85 : totalAbove * 0.52) - totalBelow * 0.5) * floorH
+                : ((totalAbove - totalBelow) * 0.5) * floorH;
+            const centerY = H * 0.55;
 
             function proj(x, y, z) {
                 const rx = x * cosY - z * sinY;
@@ -1144,141 +1153,316 @@
                 }
             }
 
-            // 1. 繪製地面格線平台 (y = 0)
-            const gHalf = bWidth * 1.18;
-            const gPts = [
-                proj(-gHalf, 0, -gHalf),
-                proj(gHalf, 0, -gHalf),
-                proj(gHalf, 0, gHalf),
-                proj(-gHalf, 0, gHalf)
-            ];
-            drawPoly(gPts, 'rgba(30, 41, 59, 0.55)', 'rgba(100, 116, 139, 0.35)', 1);
-
-            ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
-            ctx.lineWidth = 1;
-            const gridSteps = 4;
-            for (let i = -gridSteps; i <= gridSteps; i++) {
-                const d = (i / gridSteps) * gHalf;
-                const p1 = proj(d, 0, -gHalf), p2 = proj(d, 0, gHalf);
-                ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
-                const q1 = proj(-gHalf, 0, d), q2 = proj(gHalf, 0, d);
-                ctx.beginPath(); ctx.moveTo(q1.x, q1.y); ctx.lineTo(q2.x, q2.y); ctx.stroke();
-            }
-
-            // 繪製單一 3D 樓層方塊（由下往上疊加，確保 Painter's algorithm 遮擋正確）
-            function drawSlab(y0, y1, hw, hd, colors, isTarget) {
-                const v = [
-                    proj(-hw, y0, -hd), proj(hw, y0, -hd), proj(hw, y0, hd), proj(-hw, y0, hd),
-                    proj(-hw, y1, -hd), proj(hw, y1, -hd), proj(hw, y1, hd), proj(-hw, y1, hd)
-                ];
-                // 4 個側面，依深度 z 排序，先畫背面再畫正面
-                const sides = [
-                    { pts: [v[0], v[1], v[5], v[4]], col: colors.front, z: (v[0].z + v[1].z + v[5].z + v[4].z) / 4, face: 'front' },
-                    { pts: [v[1], v[2], v[6], v[5]], col: colors.right, z: (v[1].z + v[2].z + v[6].z + v[5].z) / 4, face: 'right' },
-                    { pts: [v[2], v[3], v[7], v[6]], col: colors.back,  z: (v[2].z + v[3].z + v[7].z + v[6].z) / 4, face: 'back' },
-                    { pts: [v[3], v[0], v[4], v[7]], col: colors.left,  z: (v[3].z + v[0].z + v[4].z + v[7].z) / 4, face: 'left' }
-                ];
-                sides.sort((a, b) => a.z - b.z);
-                // 只繪製面向觀察者的兩個前側面（外加目標樓層光暈）
-                for (let i = 2; i < 4; i++) {
-                    const s = sides[i];
-                    drawPoly(s.pts, s.col, colors.stroke, isTarget ? 1.6 : 0.8);
-                    // 畫建築窗戶立面條紋
-                    if (floorH >= 7) {
-                        const wCols = s.face === 'front' || s.face === 'back' ? 4 : 3;
-                        for (let c = 0; c < wCols; c++) {
-                            const t0 = (c + 0.18) / wCols;
-                            const t1 = (c + 0.82) / wCols;
-                            const b0 = { x: s.pts[0].x + (s.pts[1].x - s.pts[0].x) * t0, y: s.pts[0].y + (s.pts[1].y - s.pts[0].y) * t0 };
-                            const b1 = { x: s.pts[0].x + (s.pts[1].x - s.pts[0].x) * t1, y: s.pts[0].y + (s.pts[1].y - s.pts[0].y) * t1 };
-                            const u0 = { x: s.pts[3].x + (s.pts[2].x - s.pts[3].x) * t0, y: s.pts[3].y + (s.pts[2].y - s.pts[3].y) * t0 };
-                            const u1 = { x: s.pts[3].x + (s.pts[2].x - s.pts[3].x) * t1, y: s.pts[3].y + (s.pts[2].y - s.pts[3].y) * t1 };
-                            const wy0 = 0.24, wy1 = 0.78;
-                            const wp = [
-                                { x: b0.x + (u0.x - b0.x) * wy0, y: b0.y + (u0.y - b0.y) * wy0 },
-                                { x: b1.x + (u1.x - b1.x) * wy0, y: b1.y + (u1.y - b1.y) * wy0 },
-                                { x: b1.x + (u1.x - b1.x) * wy1, y: b1.y + (u1.y - b1.y) * wy1 },
-                                { x: b0.x + (u0.x - b0.x) * wy1, y: b0.y + (u0.y - b0.y) * wy1 }
-                            ];
-                            drawPoly(wp, colors.window, null);
-                        }
-                    }
-                }
-                // 頂面
-                drawPoly([v[4], v[5], v[6], v[7]], colors.top, colors.stroke, isTarget ? 1.5 : 0.7);
-            }
-
-            const pulseAlpha = 0.78 + 0.22 * Math.sin(b3dState.pulse);
-            const targetPalette = isCourt ? {
-                front: `rgba(239, 68, 68, ${pulseAlpha.toFixed(2)})`,
-                right: `rgba(185, 28, 28, ${pulseAlpha.toFixed(2)})`,
-                back:  `rgba(220, 38, 38, ${pulseAlpha.toFixed(2)})`,
-                left:  `rgba(153, 27, 27, ${pulseAlpha.toFixed(2)})`,
-                top:   'rgba(252, 165, 165, 0.95)',
-                stroke:'#fef08a',
-                window:'rgba(254, 249, 195, 0.92)'
-            } : {
-                front: `rgba(14, 165, 233, ${pulseAlpha.toFixed(2)})`,
-                right: `rgba(3, 105, 161, ${pulseAlpha.toFixed(2)})`,
-                back:  `rgba(2, 132, 199, ${pulseAlpha.toFixed(2)})`,
-                left:  `rgba(7, 89, 133, ${pulseAlpha.toFixed(2)})`,
-                top:   'rgba(186, 230, 253, 0.95)',
-                stroke:'#bae6fd',
-                window:'rgba(240, 249, 255, 0.95)'
-            };
-
-            const normalPalette = {
-                front: 'rgba(148, 163, 184, 0.42)',
-                right: 'rgba(100, 116, 139, 0.48)',
-                back:  'rgba(148, 163, 184, 0.40)',
-                left:  'rgba(71, 85, 105, 0.50)',
-                top:   'rgba(203, 213, 225, 0.38)',
-                stroke:'rgba(203, 213, 225, 0.38)',
-                window:'rgba(226, 232, 240, 0.25)'
-            };
-
-            const basementPalette = {
-                front: 'rgba(71, 85, 105, 0.52)',
-                right: 'rgba(51, 65, 85, 0.58)',
-                back:  'rgba(71, 85, 105, 0.50)',
-                left:  'rgba(30, 41, 59, 0.62)',
-                top:   'rgba(100, 116, 139, 0.35)',
-                stroke:'rgba(148, 163, 184, 0.3)',
-                window:'rgba(148, 163, 184, 0.14)'
-            };
-
-            // 2. 由最底層 (B_n) 往上繪製到頂層 (totalAbove)
-            const levels = [];
-            for (let b = totalBelow; b >= 1; b--) levels.push(-b);
-            for (let f = 1; f <= totalAbove; f++) levels.push(f);
-
             const hwBase = bWidth * 0.5;
             const hdBase = bDepth * 0.5;
             let anchorTargetY = null;
+            const pulseAlpha = 0.78 + 0.22 * Math.sin(b3dState.pulse);
 
-            levels.forEach(lvl => {
-                const isTarget = targetSet.has(lvl);
-                const y0 = lvl > 0 ? (lvl - 1) * floorH : lvl * floorH;
-                const y1 = y0 + floorH * 0.94;
-                const expand = isTarget ? 1.07 : 1.0;
-                const pal = isTarget ? targetPalette : (lvl < 0 ? basementPalette : normalPalette);
-                drawSlab(y0, y1, hwBase * expand, hdBase * expand, pal, isTarget);
-                if (isTarget) {
-                    anchorTargetY = (y0 + y1) * 0.5;
+            if (isLowRise) {
+                // ============ 台灣常見住宅模型：1 層平房 & 2~4 層透天厝 ============
+                const unit = bWidth / (totalAbove === 1 ? 3.2 : 2.4);
+                const faces = [];
+
+                function pushFace(worldPts, fill, stroke, lw = 0.9, zBias = 0) {
+                    const p = worldPts.map(pt => proj(pt[0], pt[1], pt[2]));
+                    let zSum = 0;
+                    for (let i = 0; i < p.length; i++) zSum += p[i].z;
+                    faces.push({ pts: p, fill, stroke, lw, z: (zSum / p.length) + zBias });
                 }
-            });
 
-            // 3. 屋頂機房 / 女兒牆點綴
-            const roofY = totalAbove * floorH;
-            drawSlab(roofY, roofY + Math.min(10, floorH * 0.6), hwBase * 0.42, hdBase * 0.42, {
-                front: 'rgba(100, 116, 139, 0.7)',
-                right: 'rgba(71, 85, 105, 0.75)',
-                back:  'rgba(100, 116, 139, 0.68)',
-                left:  'rgba(51, 65, 85, 0.78)',
-                top:   'rgba(148, 163, 184, 0.82)',
-                stroke:'rgba(203, 213, 225, 0.5)',
-                window:'transparent'
-            }, false);
+                function pushBox(cx, cy, cz, w, h, d, pal, stroke, lw = 0.85, zBias = 0) {
+                    const x0 = cx - w / 2, x1 = cx + w / 2;
+                    const y0 = cy - h / 2, y1 = cy + h / 2;
+                    const z0 = cz - d / 2, z1 = cz + d / 2;
+                    // +z 正面, -z 背面, +x 右面, -x 左面, +y 頂面
+                    pushFace([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]], pal.front, stroke, lw, zBias);
+                    pushFace([[x1, y0, z0], [x0, y0, z0], [x0, y1, z0], [x1, y1, z0]], pal.back, stroke, lw, zBias);
+                    pushFace([[x1, y0, z1], [x1, y0, z0], [x1, y1, z0], [x1, y1, z1]], pal.right, stroke, lw, zBias);
+                    pushFace([[x0, y0, z0], [x0, y0, z1], [x0, y1, z1], [x0, y1, z0]], pal.left, stroke, lw, zBias);
+                    pushFace([[x0, y1, z1], [x1, y1, z1], [x1, y1, z0], [x0, y1, z0]], pal.top, stroke, lw, zBias);
+                }
+
+                function pushFrontWindow(wx, wy, faceZ, zBias = 2.0) {
+                    const fw = 0.52 * unit, fh = 0.56 * unit;
+                    const gw = 0.40 * unit, gh = 0.44 * unit;
+                    const zf = faceZ + 0.03 * unit;
+                    const zg = faceZ + 0.05 * unit;
+                    pushFace([
+                        [wx - fw / 2, wy - fh / 2, zf], [wx + fw / 2, wy - fh / 2, zf],
+                        [wx + fw / 2, wy + fh / 2, zf], [wx - fw / 2, wy + fh / 2, zf]
+                    ], '#b9ab92', 'rgba(90,78,60,0.45)', 0.7, zBias);
+                    pushFace([
+                        [wx - gw / 2, wy - gh / 2, zg], [wx + gw / 2, wy - gh / 2, zg],
+                        [wx + gw / 2, wy + gh / 2, zg], [wx - gw / 2, wy + gh / 2, zg]
+                    ], '#5b7a8c', 'rgba(226,232,240,0.35)', 0.6, zBias + 0.6);
+                }
+
+                // 1. 庭院草地平台與前方馬路 (y = 0)
+                const gHalf = 2.35 * unit;
+                const gPts = [
+                    proj(-gHalf, 0, -gHalf), proj(gHalf, 0, -gHalf),
+                    proj(gHalf, 0, gHalf), proj(-gHalf, 0, gHalf)
+                ];
+                drawPoly(gPts, 'rgba(176, 194, 162, 0.78)', 'rgba(148, 163, 184, 0.4)', 1);
+                const roadZ0 = gHalf - 0.62 * unit, roadZ1 = gHalf;
+                const roadPts = [
+                    proj(-gHalf, 0.5, roadZ0), proj(gHalf, 0.5, roadZ0),
+                    proj(gHalf, 0.5, roadZ1), proj(-gHalf, 0.5, roadZ1)
+                ];
+                drawPoly(roadPts, 'rgba(130, 128, 118, 0.88)', 'rgba(100, 100, 92, 0.45)', 0.8);
+
+                // 地下層 (若有)
+                const bsmtPal = { front: '#475569', right: '#334155', back: '#475569', left: '#1e293b', top: '#64748b' };
+                for (let b = totalBelow; b >= 1; b--) {
+                    const lvl = -b;
+                    const isT = targetSet.has(lvl);
+                    const y0 = lvl * floorH;
+                    const pal = isT ? (isCourt
+                        ? { front: `rgba(239,68,68,${pulseAlpha.toFixed(2)})`, right: '#b91c1c', back: '#dc2626', left: '#991b1b', top: '#fca5a5' }
+                        : { front: `rgba(14,165,233,${pulseAlpha.toFixed(2)})`, right: '#0369a1', back: '#0284c7', left: '#075985', top: '#bae6fd' })
+                        : bsmtPal;
+                    pushBox(0, y0 + floorH * 0.5, 0, bWidth, floorH * 0.96, bDepth, pal, isT ? '#fde047' : 'rgba(148,163,184,0.35)', isT ? 1.5 : 0.7);
+                    if (isT) anchorTargetY = y0 + floorH * 0.5;
+                }
+
+                const wallCream = { front: '#e8dcc8', right: '#d2c3a8', back: '#ddd0ba', left: '#bfb094', top: '#f0e6d6' };
+                const trimPal = { front: '#b9ab92', right: '#a3947a', back: '#b0a288', left: '#94866d', top: '#cfc3ac' };
+                const flatRoofPal = { front: '#9aa3a8', right: '#808a90', back: '#929ca1', left: '#737d82', top: '#b2bbc0' };
+                const accentStroke = isCourt ? '#fde047' : '#38bdf8';
+                const targetWallPal = isCourt
+                    ? { front: `rgba(239,68,68,${pulseAlpha.toFixed(2)})`, right: '#b91c1c', back: '#dc2626', left: '#991b1b', top: '#fca5a5' }
+                    : { front: `rgba(14,165,233,${pulseAlpha.toFixed(2)})`, right: '#0369a1', back: '#0284c7', left: '#075985', top: '#bae6fd' };
+
+                const faceZ = bDepth / 2;
+
+                if (totalAbove === 1) {
+                    // ---- 一層平房：米色牆面 + 紅瓦斜屋頂 + 中央木門與門階 + 左右窗戶 ----
+                    const H1 = floorH;
+                    const isT = targetSet.has(1);
+                    const wallStroke = isT ? accentStroke : 'rgba(120, 108, 90, 0.55)';
+                    pushBox(0, H1 / 2, 0, bWidth, H1, bDepth, wallCream, wallStroke, isT ? 1.8 : 0.9);
+                    if (isT) anchorTargetY = H1 * 0.55;
+
+                    // 中央木門 + 門前台階 + 左右窗戶
+                    const dw = 0.52 * unit, dh = H1 * 0.68;
+                    pushFace([
+                        [-dw / 2, 0, faceZ + 0.03 * unit], [dw / 2, 0, faceZ + 0.03 * unit],
+                        [dw / 2, dh, faceZ + 0.03 * unit], [-dw / 2, dh, faceZ + 0.03 * unit]
+                    ], '#7a5c45', '#543d2c', 0.8, 2.0);
+                    pushBox(0, 0.045 * unit, faceZ + 0.17 * unit, 0.85 * unit, 0.09 * unit, 0.34 * unit, trimPal, 'rgba(90,78,60,0.4)', 0.7, 1.5);
+                    pushFrontWindow(-1.0 * unit, H1 * 0.54, faceZ, 2.0);
+                    pushFrontWindow(1.0 * unit, H1 * 0.54, faceZ, 2.0);
+
+                    // 紅瓦雙坡斜屋頂 (Gable Tile Roof)
+                    const rW = (bWidth + 0.5 * unit) / 2;
+                    const rD = (bDepth + 0.5 * unit) / 2;
+                    const rH = 0.88 * unit;
+                    const yRoof = H1;
+                    // 前後山牆三角形
+                    pushFace([[-rW, yRoof, rD], [rW, yRoof, rD], [0, yRoof + rH, rD]], '#d8cbb5', '#8c4b34', 0.9, 1.0);
+                    pushFace([[rW, yRoof, -rD], [-rW, yRoof, -rD], [0, yRoof + rH, -rD]], '#bfb096', '#8c4b34', 0.9, 1.0);
+                    // 左右紅瓦斜坡面
+                    pushFace([[rW, yRoof, rD], [rW, yRoof, -rD], [0, yRoof + rH, -rD], [0, yRoof + rH, rD]], '#b5654a', '#8c4b34', 1.0, 1.2);
+                    pushFace([[-rW, yRoof, -rD], [-rW, yRoof, rD], [0, yRoof + rH, rD], [0, yRoof + rH, -rD]], '#c97659', '#8c4b34', 1.0, 1.2);
+                } else {
+                    // ---- 2~4 層透天厝：逐層牆體 + 1F 鐵捲門/店面門 + 2F以上陽台欄杆 + 平屋頂與不鏽鋼水塔 ----
+                    const isWholeHouse = info.is_whole || targetSet.size >= totalAbove;
+                    for (let i = 0; i < totalAbove; i++) {
+                        const lvl = i + 1;
+                        const isT = targetSet.has(lvl);
+                        const y0 = i * floorH;
+                        const yc = y0 + floorH / 2;
+                        // 全棟拍賣保留溫潤米白透天外觀並加發光外框；單層標示則高亮該層色彩
+                        const useColorHighlight = isT && !isWholeHouse;
+                        const pal = useColorHighlight ? targetWallPal : wallCream;
+                        const st = isT ? accentStroke : 'rgba(120, 108, 90, 0.45)';
+                        const lw = isT ? (useColorHighlight ? 1.8 : 1.45) : 0.8;
+
+                        pushBox(0, yc, 0, bWidth, floorH * 0.98, bDepth, pal, st, lw);
+                        if (isT) anchorTargetY = yc;
+
+                        if (i === 0) {
+                            // 1 樓：車庫/店面拉門 + 右側窗戶
+                            const gw = 1.08 * unit, gh = floorH * 0.72;
+                            const gx = -0.45 * unit;
+                            pushFace([
+                                [gx - gw / 2, 0, faceZ + 0.03 * unit], [gx + gw / 2, 0, faceZ + 0.03 * unit],
+                                [gx + gw / 2, gh, faceZ + 0.03 * unit], [gx - gw / 2, gh, faceZ + 0.03 * unit]
+                            ], '#7a5c45', '#523b2a', 0.8, 2.0);
+                            pushFrontWindow(0.70 * unit, yc + 0.04 * floorH, faceZ, 2.0);
+                        } else {
+                            // 2~4 樓：雙窗 + 突出陽台底板與前緣欄杆
+                            pushFrontWindow(-0.55 * unit, yc + 0.05 * floorH, faceZ, 2.0);
+                            pushFrontWindow(0.55 * unit, yc + 0.05 * floorH, faceZ, 2.0);
+                            const balW = 1.65 * unit, balD = 0.42 * unit;
+                            const balZ = faceZ + balD / 2;
+                            // 陽台底板
+                            pushBox(0, y0 + 0.04 * floorH, balZ, balW, 0.08 * floorH, balD, trimPal, 'rgba(90,78,60,0.45)', 0.7, 2.5);
+                            // 陽台前方欄杆頂桿與左右立柱
+                            const railZ = faceZ + balD - 0.03 * unit;
+                            const railH = floorH * 0.34;
+                            pushBox(0, y0 + railH, railZ, balW, 0.045 * floorH, 0.04 * unit, trimPal, 'rgba(90,78,60,0.4)', 0.6, 3.0);
+                            pushBox(-balW / 2 + 0.03 * unit, y0 + railH / 2, railZ, 0.045 * unit, railH, 0.04 * unit, trimPal, null, 0.5, 2.8);
+                            pushBox(balW / 2 - 0.03 * unit, y0 + railH / 2, railZ, 0.045 * unit, railH, 0.04 * unit, trimPal, null, 0.5, 2.8);
+                        }
+                    }
+
+                    // 平屋頂女兒牆簷板
+                    const Htop = totalAbove * floorH;
+                    pushBox(0, Htop + 0.06 * unit, 0, bWidth + 0.14 * unit, 0.12 * unit, bDepth + 0.14 * unit, flatRoofPal, 'rgba(100,116,139,0.55)', 0.9, 1.0);
+
+                    // 屋頂台灣經典不鏽鋼圓形水塔 (8 邊柱體近似圓柱)
+                    const tx = 0.58 * unit, tz = -0.45 * unit;
+                    const tr = 0.26 * unit, th = 0.42 * unit;
+                    const ty0 = Htop + 0.12 * unit, ty1 = ty0 + th;
+                    const segs = 8;
+                    const topRing = [];
+                    for (let k = 0; k < segs; k++) {
+                        const a0 = (k / segs) * Math.PI * 2;
+                        const a1 = ((k + 1) / segs) * Math.PI * 2;
+                        const x0 = tx + Math.cos(a0) * tr, z0 = tz + Math.sin(a0) * tr;
+                        const x1 = tx + Math.cos(a1) * tr, z1 = tz + Math.sin(a1) * tr;
+                        topRing.push([x0, ty1, z0]);
+                        const shade = k % 2 === 0 ? '#a8bcc1' : '#8da3a9';
+                        pushFace([[x0, ty0, z0], [x1, ty0, z1], [x1, ty1, z1], [x0, ty1, z0]], shade, 'rgba(71,85,105,0.45)', 0.6, 1.5);
+                    }
+                    pushFace(topRing, '#c4d5d9', 'rgba(71,85,105,0.5)', 0.7, 2.0);
+                }
+
+                // 依深度由遠到近繪製所有立體面
+                faces.sort((a, b) => a.z - b.z);
+                for (let i = 0; i < faces.length; i++) {
+                    const f = faces[i];
+                    drawPoly(f.pts, f.fill, f.stroke, f.lw);
+                }
+            } else {
+                // ============ 華廈與大樓模型 (5 層以上維持原設計不變) ============
+                // 1. 繪製地面格線平台 (y = 0)
+                const gHalf = bWidth * 1.18;
+                const gPts = [
+                    proj(-gHalf, 0, -gHalf),
+                    proj(gHalf, 0, -gHalf),
+                    proj(gHalf, 0, gHalf),
+                    proj(-gHalf, 0, gHalf)
+                ];
+                drawPoly(gPts, 'rgba(30, 41, 59, 0.55)', 'rgba(100, 116, 139, 0.35)', 1);
+
+                ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+                ctx.lineWidth = 1;
+                const gridSteps = 4;
+                for (let i = -gridSteps; i <= gridSteps; i++) {
+                    const d = (i / gridSteps) * gHalf;
+                    const p1 = proj(d, 0, -gHalf), p2 = proj(d, 0, gHalf);
+                    ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+                    const q1 = proj(-gHalf, 0, d), q2 = proj(gHalf, 0, d);
+                    ctx.beginPath(); ctx.moveTo(q1.x, q1.y); ctx.lineTo(q2.x, q2.y); ctx.stroke();
+                }
+
+                // 繪製單一 3D 樓層方塊（由下往上疊加，確保 Painter's algorithm 遮擋正確）
+                function drawSlab(y0, y1, hw, hd, colors, isTarget) {
+                    const v = [
+                        proj(-hw, y0, -hd), proj(hw, y0, -hd), proj(hw, y0, hd), proj(-hw, y0, hd),
+                        proj(-hw, y1, -hd), proj(hw, y1, -hd), proj(hw, y1, hd), proj(-hw, y1, hd)
+                    ];
+                    const sides = [
+                        { pts: [v[0], v[1], v[5], v[4]], col: colors.front, z: (v[0].z + v[1].z + v[5].z + v[4].z) / 4, face: 'front' },
+                        { pts: [v[1], v[2], v[6], v[5]], col: colors.right, z: (v[1].z + v[2].z + v[6].z + v[5].z) / 4, face: 'right' },
+                        { pts: [v[2], v[3], v[7], v[6]], col: colors.back,  z: (v[2].z + v[3].z + v[7].z + v[6].z) / 4, face: 'back' },
+                        { pts: [v[3], v[0], v[4], v[7]], col: colors.left,  z: (v[3].z + v[0].z + v[4].z + v[7].z) / 4, face: 'left' }
+                    ];
+                    sides.sort((a, b) => a.z - b.z);
+                    for (let i = 2; i < 4; i++) {
+                        const s = sides[i];
+                        drawPoly(s.pts, s.col, colors.stroke, isTarget ? 1.6 : 0.8);
+                        if (floorH >= 7) {
+                            const wCols = s.face === 'front' || s.face === 'back' ? 4 : 3;
+                            for (let c = 0; c < wCols; c++) {
+                                const t0 = (c + 0.18) / wCols;
+                                const t1 = (c + 0.82) / wCols;
+                                const b0 = { x: s.pts[0].x + (s.pts[1].x - s.pts[0].x) * t0, y: s.pts[0].y + (s.pts[1].y - s.pts[0].y) * t0 };
+                                const b1 = { x: s.pts[0].x + (s.pts[1].x - s.pts[0].x) * t1, y: s.pts[0].y + (s.pts[1].y - s.pts[0].y) * t1 };
+                                const u0 = { x: s.pts[3].x + (s.pts[2].x - s.pts[3].x) * t0, y: s.pts[3].y + (s.pts[2].y - s.pts[3].y) * t0 };
+                                const u1 = { x: s.pts[3].x + (s.pts[2].x - s.pts[3].x) * t1, y: s.pts[3].y + (s.pts[2].y - s.pts[3].y) * t1 };
+                                const wy0 = 0.24, wy1 = 0.78;
+                                const wp = [
+                                    { x: b0.x + (u0.x - b0.x) * wy0, y: b0.y + (u0.y - b0.y) * wy0 },
+                                    { x: b1.x + (u1.x - b1.x) * wy0, y: b1.y + (u1.y - b1.y) * wy0 },
+                                    { x: b1.x + (u1.x - b1.x) * wy1, y: b1.y + (u1.y - b1.y) * wy1 },
+                                    { x: b0.x + (u0.x - b0.x) * wy1, y: b0.y + (u0.y - b0.y) * wy1 }
+                                ];
+                                drawPoly(wp, colors.window, null);
+                            }
+                        }
+                    }
+                    drawPoly([v[4], v[5], v[6], v[7]], colors.top, colors.stroke, isTarget ? 1.5 : 0.7);
+                }
+
+                const targetPalette = isCourt ? {
+                    front: `rgba(239, 68, 68, ${pulseAlpha.toFixed(2)})`,
+                    right: `rgba(185, 28, 28, ${pulseAlpha.toFixed(2)})`,
+                    back:  `rgba(220, 38, 38, ${pulseAlpha.toFixed(2)})`,
+                    left:  `rgba(153, 27, 27, ${pulseAlpha.toFixed(2)})`,
+                    top:   'rgba(252, 165, 165, 0.95)',
+                    stroke:'#fef08a',
+                    window:'rgba(254, 249, 195, 0.92)'
+                } : {
+                    front: `rgba(14, 165, 233, ${pulseAlpha.toFixed(2)})`,
+                    right: `rgba(3, 105, 161, ${pulseAlpha.toFixed(2)})`,
+                    back:  `rgba(2, 132, 199, ${pulseAlpha.toFixed(2)})`,
+                    left:  `rgba(7, 89, 133, ${pulseAlpha.toFixed(2)})`,
+                    top:   'rgba(186, 230, 253, 0.95)',
+                    stroke:'#bae6fd',
+                    window:'rgba(240, 249, 255, 0.95)'
+                };
+
+                const normalPalette = {
+                    front: 'rgba(148, 163, 184, 0.42)',
+                    right: 'rgba(100, 116, 139, 0.48)',
+                    back:  'rgba(148, 163, 184, 0.40)',
+                    left:  'rgba(71, 85, 105, 0.50)',
+                    top:   'rgba(203, 213, 225, 0.38)',
+                    stroke:'rgba(203, 213, 225, 0.38)',
+                    window:'rgba(226, 232, 240, 0.25)'
+                };
+
+                const basementPalette = {
+                    front: 'rgba(71, 85, 105, 0.52)',
+                    right: 'rgba(51, 65, 85, 0.58)',
+                    back:  'rgba(71, 85, 105, 0.50)',
+                    left:  'rgba(30, 41, 59, 0.62)',
+                    top:   'rgba(100, 116, 139, 0.35)',
+                    stroke:'rgba(148, 163, 184, 0.3)',
+                    window:'rgba(148, 163, 184, 0.14)'
+                };
+
+                const levels = [];
+                for (let b = totalBelow; b >= 1; b--) levels.push(-b);
+                for (let f = 1; f <= totalAbove; f++) levels.push(f);
+
+                levels.forEach(lvl => {
+                    const isTarget = targetSet.has(lvl);
+                    const y0 = lvl > 0 ? (lvl - 1) * floorH : lvl * floorH;
+                    const y1 = y0 + floorH * 0.94;
+                    const expand = isTarget ? 1.07 : 1.0;
+                    const pal = isTarget ? targetPalette : (lvl < 0 ? basementPalette : normalPalette);
+                    drawSlab(y0, y1, hwBase * expand, hdBase * expand, pal, isTarget);
+                    if (isTarget) {
+                        anchorTargetY = (y0 + y1) * 0.5;
+                    }
+                });
+
+                // 屋頂機房 / 女兒牆點綴
+                const roofY = totalAbove * floorH;
+                drawSlab(roofY, roofY + Math.min(10, floorH * 0.6), hwBase * 0.42, hdBase * 0.42, {
+                    front: 'rgba(100, 116, 139, 0.7)',
+                    right: 'rgba(71, 85, 105, 0.75)',
+                    back:  'rgba(100, 116, 139, 0.68)',
+                    left:  'rgba(51, 65, 85, 0.78)',
+                    top:   'rgba(148, 163, 184, 0.82)',
+                    stroke:'rgba(203, 213, 225, 0.5)',
+                    window:'transparent'
+                }, false);
+            }
 
             // 4. 左側樓高標尺 (1F ~ 頂層)
             const rulerX = -hwBase * 1.45;
