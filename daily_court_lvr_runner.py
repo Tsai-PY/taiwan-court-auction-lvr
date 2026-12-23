@@ -795,15 +795,31 @@ class DailyCourtLvrRunner:
             opacity: 0.35;
             cursor: not-allowed;
         }}
-        .b3d-tab.active-court {{
-            background: #dc2626;
-            border-color: #f87171;
+        #b3dTabCourt:not(:disabled) {{
+            border: 1.5px solid #dc2626;
+            color: #fca5a5;
+        }}
+        #b3dTabCourt:not(:disabled):hover {{
+            background: rgba(220, 38, 38, 0.22);
             color: #ffffff;
         }}
-        .b3d-tab.active-lvr {{
-            background: #0284c7;
-            border-color: #38bdf8;
+        #b3dTabLvr:not(:disabled) {{
+            border: 1.5px solid #0284c7;
+            color: #7dd3fc;
+        }}
+        #b3dTabLvr:not(:disabled):hover {{
+            background: rgba(2, 132, 199, 0.22);
             color: #ffffff;
+        }}
+        .b3d-tab.active-court {{
+            background: #dc2626 !important;
+            border-color: #f87171 !important;
+            color: #ffffff !important;
+        }}
+        .b3d-tab.active-lvr {{
+            background: #0284c7 !important;
+            border-color: #38bdf8 !important;
+            color: #ffffff !important;
         }}
         .b3d-canvas-wrap {{
             position: relative;
