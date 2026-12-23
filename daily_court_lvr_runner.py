@@ -713,7 +713,8 @@ class DailyCourtLvrRunner:
             cursor: pointer;
         }}
         table.comparison-table tbody tr.row-selected td {{
-            box-shadow: inset 0 2px 0 #3b82f6, inset 0 -2px 0 #3b82f6;
+            background-color: #f3ead8 !important;
+            box-shadow: inset 0 2px 0 #b08968, inset 0 -2px 0 #b08968;
         }}
 
         /* 右下方 3D 建物立體模型檢視視窗 (Non-modal Popover Dialog) */
