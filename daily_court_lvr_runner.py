@@ -476,9 +476,9 @@ class DailyCourtLvrRunner:
             border: 1px solid #e2e8f0;
             margin-bottom: 24px;
             display: flex;
-            gap: 14px;
+            gap: 16px;
             align-items: center;
-            justify-content: space-between;
+            justify-content: flex-start;
             flex-wrap: wrap;
         }}
         .filter-selects {{
@@ -488,7 +488,6 @@ class DailyCourtLvrRunner:
             flex-wrap: wrap;
         }}
         .filter-search {{
-            margin-left: auto;
             display: flex;
             gap: 10px;
             align-items: center;
@@ -508,7 +507,7 @@ class DailyCourtLvrRunner:
             font-family: inherit;
             background: #ffffff;
         }}
-        .filter-section input {{ width: 280px; max-width: 100%; }}
+        .filter-section input {{ width: 340px; max-width: 100%; }}
 
         /* 雙欄相鄰的核心排版 */
         .comparison-table-wrapper {{
