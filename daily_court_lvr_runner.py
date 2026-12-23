@@ -394,7 +394,29 @@ class DailyCourtLvrRunner:
             padding-bottom: max(96px, calc(84px + env(safe-area-inset-bottom)));
             padding-left: max(16px, env(safe-area-inset-left));
             padding-right: max(16px, env(safe-area-inset-right));
+            transition: padding-right 0.25s ease;
             -webkit-font-smoothing: antialiased;
+        }}
+        @media (min-width: 1024px) {{
+            body.has-3d-open {{
+                padding-right: calc(368px + max(16px, env(safe-area-inset-right)));
+            }}
+            body.has-3d-open .container {{
+                max-width: 100%;
+                margin: 0;
+            }}
+        }}
+        @media (min-width: 769px) and (max-width: 1023px) {{
+            #building3dPanel {{
+                width: 300px;
+            }}
+            body.has-3d-open {{
+                padding-right: calc(316px + max(12px, env(safe-area-inset-right)));
+            }}
+            body.has-3d-open .container {{
+                max-width: 100%;
+                margin: 0;
+            }}
         }}
         button, a {{
             -webkit-tap-highlight-color: transparent;
@@ -584,6 +606,8 @@ class DailyCourtLvrRunner:
             display: flex;
             justify-content: space-between;
             align-items: center;
+            flex-wrap: wrap;
+            gap: 6px;
         }}
         .court-price-box {{
             background: #fee2e2;
@@ -980,6 +1004,9 @@ class DailyCourtLvrRunner:
                 right: max(12px, env(safe-area-inset-right));
                 bottom: max(12px, env(safe-area-inset-bottom));
             }}
+            body.has-3d-open {{
+                padding-bottom: calc(430px + env(safe-area-inset-bottom));
+            }}
             .b3d-canvas-wrap {{ height: 225px; }}
         }}
     </style>
@@ -1301,6 +1328,7 @@ class DailyCourtLvrRunner:
                 panel.style.display = 'flex';
             }}
             if (launcher) launcher.style.display = 'none';
+            document.body.classList.add('has-3d-open');
             start3dLoop();
         }}
 
@@ -1324,6 +1352,7 @@ class DailyCourtLvrRunner:
                 cancelAnimationFrame(b3dAnimId);
                 b3dAnimId = null;
             }}
+            document.body.classList.remove('has-3d-open');
             if (launcher && current3dRecord) launcher.style.display = 'inline-flex';
         }}
 
