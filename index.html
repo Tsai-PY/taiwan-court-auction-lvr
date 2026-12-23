@@ -120,18 +120,37 @@
             display: flex;
             gap: 14px;
             align-items: center;
+            justify-content: space-between;
             flex-wrap: wrap;
+        }
+        .filter-selects {
+            display: flex;
+            gap: 12px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .filter-search {
+            margin-left: auto;
+            display: flex;
+            gap: 10px;
+            align-items: center;
+            flex-wrap: wrap;
+        }
+        .filter-search label {
+            font-weight: 700;
+            font-size: 17.5px;
+            white-space: nowrap;
         }
         .filter-section input, .filter-section select {
             padding: 10px 14px;
             border: 1px solid #cbd5e1;
             border-radius: 10px;
-            font-size: 16px;
-            min-height: 44px;
+            font-size: 20px;
+            min-height: 48px;
             font-family: inherit;
             background: #ffffff;
         }
-        .filter-section input { flex: 1; min-width: 220px; }
+        .filter-section input { width: 280px; max-width: 100%; }
 
         /* 雙欄相鄰的核心排版 */
         .comparison-table-wrapper {
@@ -575,6 +594,8 @@
         @media (max-width: 768px) {
             .header { padding: 20px 18px; }
             .header-title h1 { font-size: 20px; }
+            .filter-selects, .filter-search { width: 100%; margin-left: 0; }
+            .filter-section select, .filter-section input { width: 100%; }
             .stat-card { min-width: calc(50% - 10px); padding: 12px 14px; }
             .stat-card .val { font-size: 20px; }
             .comparison-table-wrapper { background: transparent; border: none; box-shadow: none; }
@@ -644,18 +665,22 @@
 
         <!-- 篩選列 -->
         <div class="filter-section">
-            <label style="font-weight: 700; font-size: 14px;">🔍 快速篩選：</label>
-            <input type="text" id="searchInput" placeholder="輸入地址、路名、行政區或案號..." oninput="renderTable()">
-            <select id="countyFilter" onchange="renderTable()">
-                <option value="">全部直轄市 (臺南+高雄)</option>
-            </select>
-            <select id="roundFilter" onchange="renderTable()">
-                <option value="">全部拍次</option>
-                <option value="第1拍">第 1 拍</option>
-                <option value="第2拍">第 2 拍</option>
-                <option value="第3拍">第 3 拍</option>
-                <option value="第4拍">第 4 拍</option>
-            </select>
+            <div class="filter-selects">
+                <select id="countyFilter" onchange="renderTable()">
+                    <option value="">全部直轄市 (臺南+高雄)</option>
+                </select>
+                <select id="roundFilter" onchange="renderTable()">
+                    <option value="">全部拍次</option>
+                    <option value="第1拍">第 1 拍</option>
+                    <option value="第2拍">第 2 拍</option>
+                    <option value="第3拍">第 3 拍</option>
+                    <option value="第4拍">第 4 拍</option>
+                </select>
+            </div>
+            <div class="filter-search">
+                <label for="searchInput">🔍 快速篩選：</label>
+                <input type="text" id="searchInput" placeholder="輸入地址、路名、行政區或案號..." oninput="renderTable()">
+            </div>
         </div>
 
         <!-- 核心比對表格: 相鄰兩欄，先縣市再住址再價格 -->
