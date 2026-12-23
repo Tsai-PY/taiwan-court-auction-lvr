@@ -49,7 +49,7 @@ class CourtAuctionCrawler:
         court: str = "",
         county: str = "",
         proptype: str = "C52",  # C52: 房屋, C51: 土地, C51C52: 房地全部
-        saletype: str = "",    # 拍賣程序: 1=第一拍, 2=第二拍, 3=第三拍, 4=第四拍, ''=不限
+        saletype: str = "1",   # 拍賣程序: 1=一般拍賣, 2=特別拍賣 (不可為空)
         max_pages: int = 5,
         page_size: int = 20,
     ) -> List[Dict[str, Any]]:
@@ -108,6 +108,7 @@ class CourtAuctionCrawler:
             data_encoded = urllib.parse.urlencode(payload).encode("utf-8")
             post_headers = dict(self.headers)
             post_headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+            post_headers["Origin"] = "https://aomp109.judicial.gov.tw"
 
             req_post = urllib.request.Request(self.QUERY_URL, data=data_encoded, headers=post_headers)
 
@@ -324,6 +325,127 @@ class CourtAuctionCrawler:
             print(f"[法院爬蟲] 下載公告 PDF 失敗 ({filenm}): {e}")
 
         return False
+
+    @staticmethod
+    def _cn_to_int(s: str) -> Optional[int]:
+        """將中文數字或阿拉伯數字轉為整數（支援 1~99）"""
+        if not s:
+            return None
+        s = s.strip()
+        table = str.maketrans("０１２３４５６７８９", "0123456789")
+        s = s.translate(table)
+        if s.isdigit():
+            return int(s)
+        cn_map = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4,
+                  "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+        if s == "十":
+            return 10
+        if "十" in s:
+            parts = s.split("十", 1)
+            tens = cn_map.get(parts[0], 1) if parts[0] else 1
+            ones = cn_map.get(parts[1], 0) if parts[1] else 0
+            return tens * 10 + ones
+        if s in cn_map:
+            return cn_map[s]
+        return None
+
+    @classmethod
+    def extract_floor_info_from_pdf(cls, pdf_path: str, address: str = "") -> Optional[Dict[str, Any]]:
+        """
+        從已下載的法院公告 PDF 與法拍地址解析建物總樓層數與標的物所在樓層
+        """
+        total_floors: Optional[int] = None
+        basement_floors = 0
+        pdf_listed_floors: List[int] = []
+
+        if pdf_path and os.path.exists(pdf_path):
+            try:
+                import pypdf
+                reader = pypdf.PdfReader(pdf_path)
+                full_text = "\n".join((p.extract_text() or "") for p in reader.pages)
+                compact = re.sub(r"[ \t\u3000]+", "", full_text)
+
+                # 1. 優先從附表「屋層數 / 建物式樣」找總樓層數 (例如: 5層樓房、12層樓、地上14層)
+                tot_candidates: List[int] = []
+                for m in re.finditer(r"(?:地上|共)?([0-9０-９一二三四五六七八九十兩]+)\s*層\s*(?:樓房|樓|式|建築|鋼筋|加強|磚造|鐵造|住商|住宅|公寓|大廈|大樓|商業|辦公)", compact):
+                    val = cls._cn_to_int(m.group(1))
+                    if val and 1 <= val <= 80:
+                        tot_candidates.append(val)
+                if tot_candidates:
+                    total_floors = max(tot_candidates)
+
+                # 2. 偵測地下層數
+                for m_b in re.finditer(r"地下([0-9０-９一二三四五六七八九十兩]+)\s*層", compact):
+                    val = cls._cn_to_int(m_b.group(1))
+                    if val and 1 <= val <= 10:
+                        basement_floors = max(basement_floors, val)
+
+                # 3. 從「樓層面積」區塊 (如 一層: 39.65 二層: 55.40 ...) 捕捉各層數
+                for m_fl in re.finditer(r"(?:^|\n)([0-9０-９一二三四五六七八九十兩]+)層[:：]\s*[0-9]+", compact):
+                    val = cls._cn_to_int(m_fl.group(1))
+                    if val and 1 <= val <= 80:
+                        pdf_listed_floors.append(val)
+                if pdf_listed_floors and not total_floors:
+                    total_floors = max(pdf_listed_floors)
+            except Exception:
+                pass
+
+        # 從法拍門牌地址解析標的物樓層
+        target_floors: List[int] = []
+        is_whole = False
+        is_rooftop = False
+        if address:
+            if "頂層" in address or "頂樓" in address:
+                is_rooftop = True
+            for m_b in re.finditer(r"地下([0-9０-９一二三四五六七八九十兩]+)?[層樓室]?", address):
+                b_num = cls._cn_to_int(m_b.group(1)) if m_b.group(1) else 1
+                if b_num and 1 <= b_num <= 10:
+                    target_floors.append(-b_num)
+                    basement_floors = max(basement_floors, b_num)
+            clean_addr = re.sub(r"地下[0-9０-９一二三四五六七八九十兩]*[層樓室]?", "", address)
+            for m_f in re.finditer(r"號.*?([0-9０-９一二三四五六七八九十兩]+)\s*[樓層F]", clean_addr):
+                val = cls._cn_to_int(m_f.group(1))
+                if val and 1 <= val <= 80:
+                    target_floors.append(val)
+
+        if not total_floors or total_floors <= 0:
+            return None
+
+        if is_rooftop and not target_floors:
+            target_floors = [total_floors]
+
+        if not target_floors:
+            # 若地址未指定特定樓層，檢查 PDF 是否列出多層（透天全棟）或 1 層
+            uniq_pdf = sorted(set(pdf_listed_floors))
+            if len(uniq_pdf) >= 2 or total_floors <= 5:
+                is_whole = True
+                target_floors = list(range(1, total_floors + 1))
+            elif len(uniq_pdf) == 1:
+                target_floors = uniq_pdf
+
+        target_floors = sorted(set(target_floors))
+        max_pos = max([f for f in target_floors if f > 0], default=0)
+        if max_pos > total_floors:
+            total_floors = max_pos
+
+        if is_whole:
+            target_label = f"全棟 (1F~{total_floors}F)"
+        elif is_rooftop and target_floors == [total_floors]:
+            target_label = f"頂層 ({total_floors}F)"
+        elif target_floors:
+            parts = [f"B{abs(f)}" if f < 0 else f"{f}F" for f in target_floors]
+            target_label = "、".join(parts)
+        else:
+            target_label = "未指定樓層"
+
+        return {
+            "total_floors": total_floors,
+            "basement_floors": basement_floors,
+            "target_floors": target_floors,
+            "is_whole": is_whole,
+            "target_label": target_label,
+            "summary": f"{target_label} / 共{total_floors}層"
+        }
 
 
 if __name__ == "__main__":

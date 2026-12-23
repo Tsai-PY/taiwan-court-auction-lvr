@@ -1,0 +1,32 @@
+{
+  "name": "臺南高雄法拍屋 × 實價登錄比對系統",
+  "short_name": "南高法拍實登",
+  "description": "每日自動爬取臺南與高雄法院法拍屋公告，並比對鄰近實價登錄成交行情與 3D 建物樓層模型。",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "theme_color": "#0f172a",
+  "background_color": "#f8fafc",
+  "lang": "zh-TW",
+  "icons": [
+    {
+      "src": "icons/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ]
+}

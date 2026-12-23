@@ -85,6 +85,7 @@ class DailyCourtLvrRunner:
         print(f"\n[步驟 3/3] 正在交叉比對各案鄰近實價登錄行情，並同步下載法院公告 PDF (共 {len(court_items)} 筆)...")
         combined_records = []
         last_valid_addr = ""
+        last_valid_court_floor = None
         docs_dir = os.path.join(self.base_dir, "docs")
         os.makedirs(docs_dir, exist_ok=True)
         csrf, token = self.crawler._get_tokens()
@@ -100,9 +101,10 @@ class DailyCourtLvrRunner:
                 map_url = self.crawler.make_google_map_url(raw_addr, county, item["town"])
                 last_valid_addr = raw_addr
 
-            # 下載法院公告公文 PDF 至 docs/ 資料夾
+            # 下載法院公告公文 PDF 至 docs/ 資料夾並解析樓高與所在樓層
             filenm = item.get("doc_filenm", "")
             doc_relative_url = ""
+            pdf_save_path = ""
             if filenm:
                 # 建立乾淨的安全檔名，例如 tnd_11508_20163248727.006.pdf
                 safe_name = filenm.strip("/").replace("/", "_")
@@ -113,6 +115,15 @@ class DailyCourtLvrRunner:
 
                 if os.path.exists(pdf_save_path) and os.path.getsize(pdf_save_path) > 500:
                     doc_relative_url = f"docs/{safe_name}"
+
+            court_floor_info = self.crawler.extract_floor_info_from_pdf(
+                pdf_save_path,
+                last_valid_addr if ("同上" in raw_addr and last_valid_addr) else raw_addr
+            )
+            if court_floor_info:
+                last_valid_court_floor = court_floor_info
+            elif "同上" in raw_addr and last_valid_court_floor:
+                court_floor_info = last_valid_court_floor
 
             # 同時在 Google 地圖畫面上標示【法拍屋】與【鄰近實價登錄】兩點
             court_clean_addr = self.crawler.clean_court_address(last_valid_addr if "同上" in raw_addr and last_valid_addr else raw_addr, county, item["town"])
@@ -134,6 +145,7 @@ class DailyCourtLvrRunner:
                 "court_case_no": item["case_no"],
                 "court_court_name": item["court_name"],
                 "court_check": item["check_status"],
+                "court_floor_info": court_floor_info,
                 "doc_filenm": filenm,
                 "doc_url": doc_relative_url,
                 "google_map_url": map_url,
@@ -147,6 +159,7 @@ class DailyCourtLvrRunner:
                 "lvr_unit_price": lvr_match["lvr_unit_price"],
                 "lvr_deal_date": lvr_match["lvr_deal_date"],
                 "lvr_building_type": lvr_match["lvr_building_type"],
+                "lvr_floor_info": lvr_match.get("lvr_floor_info"),
                 "lvr_match_type": lvr_match["match_type"],
                 "lvr_diff_analysis": lvr_match["diff_analysis"],
                 "lvr_map_url": lvr_match.get("lvr_map_url", ""),
@@ -163,7 +176,7 @@ class DailyCourtLvrRunner:
         root_html_path = os.path.join(r"c:\download", "臺南高雄法拍屋與實價登錄比對系統.html")
         index_html_path = os.path.join(self.base_dir, "index.html")
 
-        # 確保 c:\download\docs 也能同步存取 PDF
+        # 確保 c:\download\docs 與 PWA 檔案也能同步存取
         if os.path.exists(r"c:\download") and os.path.abspath(self.base_dir) != os.path.abspath(r"c:\download"):
             import shutil
             root_docs = os.path.join(r"c:\download", "docs")
@@ -176,6 +189,24 @@ class DailyCourtLvrRunner:
                         shutil.copy2(src, dst)
                     except Exception:
                         pass
+            for pwa_file in ["manifest.webmanifest", "sw.js"]:
+                src_pwa = os.path.join(self.base_dir, pwa_file)
+                if os.path.exists(src_pwa):
+                    try:
+                        shutil.copy2(src_pwa, os.path.join(r"c:\download", pwa_file))
+                    except Exception:
+                        pass
+            icons_src = os.path.join(self.base_dir, "icons")
+            if os.path.isdir(icons_src):
+                root_icons = os.path.join(r"c:\download", "icons")
+                os.makedirs(root_icons, exist_ok=True)
+                for icon_f in os.listdir(icons_src):
+                    s_ic = os.path.join(icons_src, icon_f)
+                    if os.path.isfile(s_ic):
+                        try:
+                            shutil.copy2(s_ic, os.path.join(root_icons, icon_f))
+                        except Exception:
+                            pass
 
         target_paths = [html_dated_path, html_latest_path, index_html_path]
         if os.path.exists(r"c:\download"):
@@ -329,8 +360,15 @@ class DailyCourtLvrRunner:
 <html lang="zh-TW">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>每日法院法拍屋 × 實價登錄 鄰近成交比對系統</title>
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="南高法拍實登">
+    <meta name="theme-color" content="#0f172a">
+    <link rel="manifest" href="manifest.webmanifest">
+    <link rel="apple-touch-icon" sizes="180x180" href="icons/apple-touch-icon.png">
+    <title>臺南高雄法拍屋 × 實價登錄 鄰近成交比對系統</title>
     <link href="https://fonts.googleapis.com/css2?family=Noto+Sans+TC:wght@400;500;700;900&display=swap" rel="stylesheet">
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
     <style>
@@ -345,11 +383,34 @@ class DailyCourtLvrRunner:
             --card-shadow: 0 4px 6px -1px rgb(0 0 0 / 0.1), 0 2px 4px -2px rgb(0 0 0 / 0.1);
         }}
         * {{ box-sizing: border-box; margin: 0; padding: 0; }}
-        body {{
-            font-family: 'Noto Sans TC', sans-serif;
+        html, body {{
+            min-height: 100dvh;
             background: var(--bg);
+        }}
+        body {{
+            font-family: -apple-system, BlinkMacSystemFont, 'Noto Sans TC', sans-serif;
             color: #1e293b;
-            padding: 24px 20px;
+            padding-top: max(20px, env(safe-area-inset-top));
+            padding-bottom: max(96px, calc(84px + env(safe-area-inset-bottom)));
+            padding-left: max(16px, env(safe-area-inset-left));
+            padding-right: max(16px, env(safe-area-inset-right));
+            -webkit-font-smoothing: antialiased;
+        }}
+        button, a {{
+            -webkit-tap-highlight-color: transparent;
+            user-select: none;
+        }}
+        .offline-banner {{
+            display: none;
+            background: #fef3c7;
+            color: #92400e;
+            border: 1px solid #fcd34d;
+            border-radius: 10px;
+            padding: 10px 16px;
+            margin-bottom: 16px;
+            font-size: 14px;
+            font-weight: 700;
+            text-align: center;
         }}
         .container {{
             max-width: 1400px;
@@ -422,11 +483,13 @@ class DailyCourtLvrRunner:
         .filter-section input, .filter-section select {{
             padding: 10px 14px;
             border: 1px solid #cbd5e1;
-            border-radius: 8px;
-            font-size: 14px;
+            border-radius: 10px;
+            font-size: 16px;
+            min-height: 44px;
             font-family: inherit;
+            background: #ffffff;
         }}
-        .filter-section input {{ flex: 1; min-width: 240px; }}
+        .filter-section input {{ flex: 1; min-width: 220px; }}
 
         /* 雙欄相鄰的核心排版 */
         .comparison-table-wrapper {{
@@ -590,10 +653,294 @@ class DailyCourtLvrRunner:
             border-color: #15803d;
             box-shadow: 0 2px 4px rgba(0,0,0,0.1);
         }}
+        .btn-3d {{
+            border: 1px solid transparent;
+            padding: 4px 10px;
+            border-radius: 8px;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            gap: 4px;
+            font-family: inherit;
+            transition: all 0.2s ease;
+        }}
+        .btn-3d-court {{
+            background: #fff1f2;
+            color: #be123c;
+            border-color: #fda4af;
+        }}
+        .btn-3d-court:hover {{
+            background: #e11d48;
+            color: #ffffff;
+            border-color: #be123c;
+        }}
+        .btn-3d-lvr {{
+            background: #e0f2fe;
+            color: #0369a1;
+            border-color: #7dd3fc;
+        }}
+        .btn-3d-lvr:hover {{
+            background: #0284c7;
+            color: #ffffff;
+            border-color: #0369a1;
+        }}
+        table.comparison-table tbody tr {{
+            transition: background-color 0.15s ease;
+        }}
+        table.comparison-table tbody tr.row-has-3d {{
+            cursor: pointer;
+        }}
+        table.comparison-table tbody tr.row-selected td {{
+            box-shadow: inset 0 2px 0 #3b82f6, inset 0 -2px 0 #3b82f6;
+        }}
+
+        /* 右下方 3D 建物立體模型檢視視窗 (Non-modal Popover Dialog) */
+        @supports not selector(:popover-open) {{
+            #building3dPanel[popover]:not(.\\:popover-open) {{
+                display: none;
+            }}
+        }}
+        #building3dPanel {{
+            position: fixed;
+            inset: auto max(18px, env(safe-area-inset-right)) max(18px, env(safe-area-inset-bottom)) auto;
+            margin: 0;
+            padding: 0;
+            width: 348px;
+            max-width: calc(100vw - 24px);
+            border: 1px solid rgba(148, 163, 184, 0.35);
+            border-radius: 18px;
+            background: rgba(15, 23, 42, 0.96);
+            color: #f8fafc;
+            box-shadow: 0 20px 45px rgba(15, 23, 42, 0.45), 0 0 0 1px rgba(255,255,255,0.06) inset;
+            overflow: hidden;
+            backdrop-filter: blur(14px);
+            -webkit-backdrop-filter: blur(14px);
+            z-index: 1200;
+        }}
+        #building3dPanel:is(:popover-open, .\\:popover-open) {{
+            display: flex;
+            flex-direction: column;
+        }}
+        .b3d-header {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            padding: 11px 14px;
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            border-bottom: 1px solid rgba(148, 163, 184, 0.2);
+        }}
+        .b3d-title {{
+            font-size: 14px;
+            font-weight: 800;
+            display: flex;
+            align-items: center;
+            gap: 6px;
+            color: #f8fafc;
+            white-space: nowrap;
+        }}
+        .b3d-header-actions {{
+            display: flex;
+            align-items: center;
+            gap: 4px;
+        }}
+        .b3d-icon-btn {{
+            background: rgba(255, 255, 255, 0.1);
+            color: #e2e8f0;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            border-radius: 8px;
+            min-width: 32px;
+            height: 32px;
+            padding: 0 8px;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            font-family: inherit;
+        }}
+        .b3d-icon-btn:hover {{
+            background: rgba(255, 255, 255, 0.2);
+            color: #ffffff;
+        }}
+        .b3d-icon-btn.active {{
+            background: #2563eb;
+            border-color: #60a5fa;
+            color: #ffffff;
+        }}
+        .b3d-tabs {{
+            display: flex;
+            gap: 6px;
+            padding: 8px 12px;
+            background: rgba(30, 41, 59, 0.75);
+            border-bottom: 1px solid rgba(148, 163, 184, 0.15);
+        }}
+        .b3d-tab {{
+            flex: 1;
+            padding: 7px 8px;
+            border-radius: 9px;
+            border: 1px solid rgba(148, 163, 184, 0.25);
+            background: rgba(15, 23, 42, 0.5);
+            color: #94a3b8;
+            font-size: 12px;
+            font-weight: 700;
+            cursor: pointer;
+            font-family: inherit;
+            transition: all 0.18s ease;
+        }}
+        .b3d-tab:disabled {{
+            opacity: 0.35;
+            cursor: not-allowed;
+        }}
+        .b3d-tab.active-court {{
+            background: #dc2626;
+            border-color: #f87171;
+            color: #ffffff;
+        }}
+        .b3d-tab.active-lvr {{
+            background: #0284c7;
+            border-color: #38bdf8;
+            color: #ffffff;
+        }}
+        .b3d-canvas-wrap {{
+            position: relative;
+            width: 100%;
+            height: 270px;
+            background: radial-gradient(circle at 50% 35%, #1e293b 0%, #0b1120 100%);
+            cursor: grab;
+            touch-action: none;
+        }}
+        .b3d-canvas-wrap:active {{
+            cursor: grabbing;
+        }}
+        #building3dCanvas {{
+            width: 100%;
+            height: 100%;
+            display: block;
+        }}
+        .b3d-hint {{
+            position: absolute;
+            left: 10px;
+            bottom: 8px;
+            font-size: 11px;
+            color: rgba(203, 213, 225, 0.75);
+            background: rgba(15, 23, 42, 0.65);
+            padding: 3px 8px;
+            border-radius: 999px;
+            pointer-events: none;
+        }}
+        .b3d-zoom-controls {{
+            position: absolute;
+            right: 10px;
+            bottom: 8px;
+            display: flex;
+            gap: 4px;
+        }}
+        .b3d-info {{
+            padding: 10px 14px 12px;
+            background: #0f172a;
+            border-top: 1px solid rgba(148, 163, 184, 0.2);
+            display: flex;
+            flex-direction: column;
+            gap: 6px;
+        }}
+        .b3d-addr {{
+            font-size: 13px;
+            font-weight: 700;
+            color: #f1f5f9;
+            line-height: 1.35;
+            word-break: break-all;
+        }}
+        .b3d-metrics {{
+            display: flex;
+            align-items: center;
+            justify-content: space-between;
+            gap: 8px;
+            flex-wrap: wrap;
+        }}
+        .b3d-pill {{
+            font-size: 12px;
+            font-weight: 800;
+            padding: 4px 10px;
+            border-radius: 999px;
+        }}
+        .b3d-pill-court {{
+            background: rgba(239, 68, 68, 0.2);
+            color: #fca5a5;
+            border: 1px solid rgba(248, 113, 113, 0.5);
+        }}
+        .b3d-pill-lvr {{
+            background: rgba(14, 165, 233, 0.2);
+            color: #7dd3fc;
+            border: 1px solid rgba(56, 189, 248, 0.5);
+        }}
+        .b3d-price {{
+            font-size: 13px;
+            font-weight: 800;
+            color: #fde047;
+        }}
+        #building3dLauncher {{
+            position: fixed;
+            right: max(18px, env(safe-area-inset-right));
+            bottom: max(18px, env(safe-area-inset-bottom));
+            z-index: 1150;
+            display: none;
+            align-items: center;
+            gap: 8px;
+            padding: 10px 16px;
+            min-height: 44px;
+            border-radius: 999px;
+            border: 1px solid rgba(148, 163, 184, 0.35);
+            background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: 800;
+            font-family: inherit;
+            cursor: pointer;
+            box-shadow: 0 10px 25px rgba(15, 23, 42, 0.35);
+        }}
+        #building3dLauncher:hover {{
+            background: #2563eb;
+        }}
+
+        /* iPhone / 小螢幕響應式原生風格適配 */
+        @media (max-width: 768px) {{
+            .header {{ padding: 20px 18px; }}
+            .header-title h1 {{ font-size: 20px; }}
+            .stat-card {{ min-width: calc(50% - 10px); padding: 12px 14px; }}
+            .stat-card .val {{ font-size: 20px; }}
+            .comparison-table-wrapper {{ background: transparent; border: none; box-shadow: none; }}
+            table.comparison-table thead {{ display: none; }}
+            table.comparison-table, table.comparison-table tbody, table.comparison-table tr, table.comparison-table td {{
+                display: block;
+                width: 100%;
+            }}
+            table.comparison-table tr {{
+                background: #ffffff;
+                border-radius: 16px;
+                margin-bottom: 16px;
+                border: 1px solid #e2e8f0;
+                box-shadow: var(--card-shadow);
+                overflow: hidden;
+            }}
+            .td-court {{ border-right: none; border-bottom: 2px dashed #e2e8f0; }}
+            table.comparison-table td {{ padding: 16px; }}
+            .btn-3d, .btn-compare, .meta-tag-doc {{ min-height: 36px; }}
+            #building3dPanel {{
+                width: calc(100vw - 24px);
+                right: max(12px, env(safe-area-inset-right));
+                bottom: max(12px, env(safe-area-inset-bottom));
+            }}
+            .b3d-canvas-wrap {{ height: 225px; }}
+        }}
     </style>
 </head>
 <body>
     <div class="container">
+        <div id="offlineBanner" class="offline-banner">📡 目前處於離線模式，正顯示本機快取之最新比對資料</div>
         <!-- 頂部資訊列 -->
         <div class="header">
             <div class="header-title">
@@ -601,10 +948,10 @@ class DailyCourtLvrRunner:
                 <p>每日自動爬取臺南地院、高雄地院、橋頭地院拍賣公告，比對同地段實價登錄成交行情 ｜ 更新時間: {update_time}</p>
             </div>
             <div style="display: flex; gap: 10px; align-items: center; flex-wrap: wrap;">
-                <button onclick="exportExcel()" style="padding: 8px 16px; background: #059669; color: white; border: none; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                <button type="button" onclick="exportExcel()" style="padding: 10px 16px; min-height: 44px; background: #059669; color: white; border: none; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
                     📊 下載 Excel (.xlsx)
                 </button>
-                <button onclick="exportCSV()" style="padding: 8px 16px; background: #0284c7; color: white; border: none; border-radius: 8px; font-weight: 700; cursor: pointer; font-size: 13px; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
+                <button type="button" onclick="exportCSV()" style="padding: 10px 16px; min-height: 44px; background: #0284c7; color: white; border: none; border-radius: 10px; font-weight: 700; cursor: pointer; font-size: 14px; display: inline-flex; align-items: center; gap: 6px; box-shadow: 0 2px 4px rgba(0,0,0,0.1);">
                     📄 下載 CSV (.csv)
                 </button>
             </div>
@@ -662,10 +1009,82 @@ class DailyCourtLvrRunner:
         </div>
     </div>
 
+    <!-- 右下方 3D 建物樓層模型浮動視窗 (Non-modal Popover Dialog) -->
+    <dialog id="building3dPanel" popover="manual" aria-labelledby="b3dTitle">
+        <div class="b3d-header">
+            <h2 id="b3dTitle" class="b3d-title">🏢 建物 3D 樓層模型</h2>
+            <div class="b3d-header-actions">
+                <button type="button" id="b3dAutoRotateBtn" class="b3d-icon-btn active" onclick="toggle3dAutoRotate()" title="自動旋轉開關">🔄</button>
+                <button type="button" class="b3d-icon-btn" onclick="reset3dView()" title="重置視角">↺</button>
+                <button type="button" class="b3d-icon-btn" onclick="close3dPanel()" aria-label="關閉 3D 建物視窗" title="縮小視窗">✕</button>
+            </div>
+        </div>
+        <div class="b3d-tabs">
+            <button type="button" id="b3dTabCourt" class="b3d-tab" onclick="switch3dMode('court')">🏛️ 法拍建物</button>
+            <button type="button" id="b3dTabLvr" class="b3d-tab" onclick="switch3dMode('lvr')">🏡 實登建物</button>
+        </div>
+        <div class="b3d-canvas-wrap" id="b3dCanvasWrap">
+            <canvas id="building3dCanvas"></canvas>
+            <span class="b3d-hint">拖曳可 360° 旋轉建物</span>
+            <div class="b3d-zoom-controls">
+                <button type="button" class="b3d-icon-btn" onclick="zoom3d(1.15)" aria-label="放大">＋</button>
+                <button type="button" class="b3d-icon-btn" onclick="zoom3d(0.87)" aria-label="縮小">－</button>
+            </div>
+        </div>
+        <div class="b3d-info">
+            <div id="b3dAddr" class="b3d-addr">請點選含樓高資料之物件</div>
+            <div class="b3d-metrics">
+                <span id="b3dFloorPill" class="b3d-pill b3d-pill-court">樓層標示</span>
+                <span id="b3dPrice" class="b3d-price"></span>
+            </div>
+        </div>
+    </dialog>
+
+    <!-- 縮小後的右下方快速開啟按鈕 -->
+    <button type="button" id="building3dLauncher" onclick="reopen3dPanel()" aria-label="開啟建物 3D 樓層模型">
+        🏢 3D 樓層模型
+    </button>
+
     <script>
         const rawData = {records_json};
+        let currentFiltered = [];
+        let selectedRecordIndex = -1;
+        let current3dRecord = null;
+        let current3dMode = 'court';
+        let b3dState = {{
+            yaw: -0.62,
+            pitch: 0.34,
+            zoom: 1.0,
+            autoRotate: true,
+            dragging: false,
+            lastX: 0,
+            lastY: 0,
+            pulse: 0
+        }};
+        let b3dAnimId = null;
+
+        // 依瀏覽器支援度條件載入 Popover Polyfill
+        if (!Object.hasOwn(HTMLElement.prototype, 'popover')) {{
+            const s = document.createElement('script');
+            s.src = 'https://unpkg.com/@oddbird/popover-polyfill@latest/dist/popover.min.js';
+            document.head.appendChild(s);
+        }}
+
+        // 註冊 PWA Service Worker 與離線偵測
+        if ('serviceWorker' in navigator && location.protocol !== 'file:') {{
+            window.addEventListener('load', () => {{
+                navigator.serviceWorker.register('./sw.js').catch(() => {{}});
+            }});
+        }}
+        function updateOnlineStatus() {{
+            const banner = document.getElementById('offlineBanner');
+            if (banner) banner.style.display = navigator.onLine ? 'none' : 'block';
+        }}
+        window.addEventListener('online', updateOnlineStatus);
+        window.addEventListener('offline', updateOnlineStatus);
 
         function init() {{
+            updateOnlineStatus();
             const counties = [...new Set(rawData.map(r => r.court_county).filter(Boolean))];
             document.getElementById('countyCount').innerText = counties.length + ' 個縣市';
 
@@ -677,7 +1096,37 @@ class DailyCourtLvrRunner:
                 select.appendChild(opt);
             }});
 
+            // 計算平均法拍折數（排除異常極端值）
+            const validRatios = rawData
+                .filter(r => r.court_price > 0 && r.lvr_price > 0 && (r.court_price / r.lvr_price) <= 2.0)
+                .map(r => (r.court_price / r.lvr_price) * 10);
+            const avgEl = document.getElementById('avgDiscount');
+            if (avgEl) {{
+                if (validRatios.length > 0) {{
+                    const avg = validRatios.reduce((a, b) => a + b, 0) / validRatios.length;
+                    avgEl.innerText = avg.toFixed(1) + ' 折';
+                }} else {{
+                    avgEl.innerText = '—';
+                }}
+            }}
+
+            setup3dInteractions();
             renderTable();
+
+            // 頁面載入後若有含樓高資料之物件，自動預載第一筆至右下方 3D 建物視窗
+            const firstIdx = currentFiltered.findIndex(r => r.court_floor_info || r.lvr_floor_info);
+            if (firstIdx !== -1) {{
+                const firstRec = currentFiltered[firstIdx];
+                const initMode = firstRec.court_floor_info ? 'court' : 'lvr';
+                if (window.innerWidth >= 768) {{
+                    show3dForRecord(firstIdx, initMode);
+                }} else {{
+                    current3dRecord = firstRec;
+                    current3dMode = initMode;
+                    selectedRecordIndex = firstIdx;
+                    document.getElementById('building3dLauncher').style.display = 'inline-flex';
+                }}
+            }}
         }}
 
         function renderTable() {{
@@ -694,6 +1143,7 @@ class DailyCourtLvrRunner:
                 }}
                 return true;
             }});
+            currentFiltered = filtered;
 
             document.getElementById('totalCount').innerText = filtered.length + ' 筆';
 
@@ -705,10 +1155,19 @@ class DailyCourtLvrRunner:
                 return;
             }}
 
-            filtered.forEach(r => {{
+            filtered.forEach((r, idx) => {{
                 const tr = document.createElement('tr');
                 const docUrl = r.doc_url || '';
                 const caseNo = r.court_case_no || '案號未明';
+                const has3d = Boolean(r.court_floor_info || r.lvr_floor_info);
+                if (has3d) {{
+                    tr.className = 'row-has-3d' + (idx === selectedRecordIndex ? ' row-selected' : '');
+                    tr.addEventListener('click', (e) => {{
+                        if (e.target.closest('a, button')) return;
+                        const mode = r.court_floor_info ? 'court' : 'lvr';
+                        show3dForRecord(idx, mode);
+                    }});
+                }}
 
                 let caseNoHtml = '';
                 if (docUrl) {{
@@ -716,6 +1175,14 @@ class DailyCourtLvrRunner:
                 }} else {{
                     caseNoHtml = `<span class="meta-tag">📂 ${{caseNo}}</span>`;
                 }}
+
+                const court3dBtn = r.court_floor_info
+                    ? `<button type="button" class="btn-3d btn-3d-court" onclick="show3dForRecord(${{idx}}, 'court')" title="在右下方視窗檢視法拍建物 3D 立體樓層模型">🏢 ${{r.court_floor_info.summary}} (3D)</button>`
+                    : '';
+
+                const lvr3dBtn = r.lvr_floor_info
+                    ? `<button type="button" class="btn-3d btn-3d-lvr" onclick="show3dForRecord(${{idx}}, 'lvr')" title="在右下方視窗檢視實價登錄建物 3D 立體樓層模型">🏢 ${{r.lvr_floor_info.summary}} (3D)</button>`
+                    : '';
 
                 tr.innerHTML = `
                     <!-- 欄位一: 法拍屋資料 -->
@@ -732,6 +1199,7 @@ class DailyCourtLvrRunner:
                             <span class="meta-tag">📅 拍賣日: ${{r.court_date}}</span>
                             <span class="meta-tag">🏷️ ${{r.court_check}}</span>
                             ${{caseNoHtml}}
+                            ${{court3dBtn}}
                             <div style="margin-left:auto; display:flex; gap:8px; align-items:center;">
                                 ${{r.compare_map_url ? `<a href="${{r.compare_map_url}}" target="_blank" class="btn-compare" title="在同一個 Google 地圖畫面同時標示法拍屋與實價登錄位置並規劃步行路線">🗺️ 雙點共同標示 ↗</a>` : ''}}
                                 <a href="${{r.google_map_url}}" target="_blank" class="btn-link" title="僅查看法拍屋單點位置">📍 查看地圖</a>
@@ -754,14 +1222,462 @@ class DailyCourtLvrRunner:
                             <span class="meta-tag">🏠 型態: ${{r.lvr_building_type}}</span>
                             <span class="meta-tag">🎯 比對: ${{r.lvr_match_type}}</span>
                             <span class="meta-tag diff-tag">💡 ${{r.lvr_diff_analysis}}</span>
+                            ${{lvr3dBtn}}
                             <div style="margin-left:auto; display:flex; gap:8px; align-items:center;">
                                 ${{r.compare_map_url ? `<a href="${{r.compare_map_url}}" target="_blank" class="btn-compare" title="在同一個 Google 地圖畫面同時標示法拍屋與實價登錄位置並規劃步行路線">🗺️ 雙點共同標示 ↗</a>` : ''}}
                                 ${{r.lvr_map_url ? `<a href="${{r.lvr_map_url}}" target="_blank" class="btn-link" style="color:#0284c7;" title="僅查看實價登錄單點位置">📍 查看地圖</a>` : ''}}
                             </div>
                         </div>
+                    </td>
                 `;
                 tbody.appendChild(tr);
             }});
+        }}
+
+        /* ================= 右下方 3D 建物樓層模型引擎 ================= */
+        function open3dPopover() {{
+            const panel = document.getElementById('building3dPanel');
+            const launcher = document.getElementById('building3dLauncher');
+            if (!panel) return;
+            try {{
+                if (typeof panel.showPopover === 'function') {{
+                    if (!panel.matches(':popover-open')) panel.showPopover();
+                }} else {{
+                    panel.classList.add(':popover-open');
+                    panel.style.display = 'flex';
+                }}
+            }} catch (e) {{
+                panel.classList.add(':popover-open');
+                panel.style.display = 'flex';
+            }}
+            if (launcher) launcher.style.display = 'none';
+            start3dLoop();
+        }}
+
+        function close3dPanel() {{
+            const panel = document.getElementById('building3dPanel');
+            const launcher = document.getElementById('building3dLauncher');
+            if (panel) {{
+                try {{
+                    if (typeof panel.hidePopover === 'function' && panel.matches(':popover-open')) {{
+                        panel.hidePopover();
+                    }} else {{
+                        panel.classList.remove(':popover-open');
+                        panel.style.display = 'none';
+                    }}
+                }} catch (e) {{
+                    panel.classList.remove(':popover-open');
+                    panel.style.display = 'none';
+                }}
+            }}
+            if (b3dAnimId) {{
+                cancelAnimationFrame(b3dAnimId);
+                b3dAnimId = null;
+            }}
+            if (launcher && current3dRecord) launcher.style.display = 'inline-flex';
+        }}
+
+        function reopen3dPanel() {{
+            if (!current3dRecord) return;
+            update3dPanelUI();
+            open3dPopover();
+        }}
+
+        function show3dForRecord(idx, mode) {{
+            const rec = currentFiltered[idx];
+            if (!rec) return;
+            const targetMode = (mode === 'court' && rec.court_floor_info) ? 'court'
+                : (mode === 'lvr' && rec.lvr_floor_info) ? 'lvr'
+                : (rec.court_floor_info ? 'court' : (rec.lvr_floor_info ? 'lvr' : null));
+            if (!targetMode) return;
+
+            selectedRecordIndex = idx;
+            current3dRecord = rec;
+            current3dMode = targetMode;
+
+            // 高亮選中的表格列
+            document.querySelectorAll('#tableBody tr').forEach((tr, i) => {{
+                tr.classList.toggle('row-selected', i === idx);
+            }});
+
+            update3dPanelUI();
+            open3dPopover();
+        }}
+
+        function switch3dMode(mode) {{
+            if (!current3dRecord) return;
+            if (mode === 'court' && !current3dRecord.court_floor_info) return;
+            if (mode === 'lvr' && !current3dRecord.lvr_floor_info) return;
+            current3dMode = mode;
+            update3dPanelUI();
+        }}
+
+        function update3dPanelUI() {{
+            if (!current3dRecord) return;
+            const r = current3dRecord;
+            const isCourt = current3dMode === 'court';
+            const info = isCourt ? r.court_floor_info : r.lvr_floor_info;
+            if (!info) return;
+
+            const tabCourt = document.getElementById('b3dTabCourt');
+            const tabLvr = document.getElementById('b3dTabLvr');
+            tabCourt.disabled = !r.court_floor_info;
+            tabLvr.disabled = !r.lvr_floor_info;
+            tabCourt.className = 'b3d-tab' + (isCourt ? ' active-court' : '');
+            tabLvr.className = 'b3d-tab' + (!isCourt ? ' active-lvr' : '');
+            tabCourt.innerText = r.court_floor_info ? `🏛️ 法拍 (${{r.court_floor_info.target_label}})` : '🏛️ 法拍 (無樓高)';
+            tabLvr.innerText = r.lvr_floor_info ? `🏡 實登 (${{r.lvr_floor_info.target_label}})` : '🏡 實登 (無樓高)';
+
+            const addrEl = document.getElementById('b3dAddr');
+            const pillEl = document.getElementById('b3dFloorPill');
+            const priceEl = document.getElementById('b3dPrice');
+            const launcher = document.getElementById('building3dLauncher');
+
+            const fullAddr = isCourt ? r.court_address : r.lvr_address;
+            addrEl.innerText = (isCourt ? '【法拍】' : '【實登】') + fullAddr;
+            addrEl.title = fullAddr;
+
+            const bsmtText = info.basement_floors > 0 ? `・地下${{info.basement_floors}}層` : '';
+            pillEl.className = 'b3d-pill ' + (isCourt ? 'b3d-pill-court' : 'b3d-pill-lvr');
+            pillEl.innerText = `📍 標的：${{info.target_label}} / 地上共 ${{info.total_floors}} 層${{bsmtText}}`;
+
+            priceEl.innerText = isCourt
+                ? `底價 NT$ ${{r.court_price_str}}`
+                : `成交 NT$ ${{r.lvr_price_str}}`;
+
+            if (launcher) {{
+                launcher.innerText = `🏢 3D 模型 (${{info.summary}})`;
+            }}
+        }}
+
+        function toggle3dAutoRotate() {{
+            b3dState.autoRotate = !b3dState.autoRotate;
+            const btn = document.getElementById('b3dAutoRotateBtn');
+            if (btn) btn.classList.toggle('active', b3dState.autoRotate);
+        }}
+
+        function reset3dView() {{
+            b3dState.yaw = -0.62;
+            b3dState.pitch = 0.34;
+            b3dState.zoom = 1.0;
+        }}
+
+        function zoom3d(factor) {{
+            b3dState.zoom = Math.max(0.65, Math.min(1.85, b3dState.zoom * factor));
+        }}
+
+        function setup3dInteractions() {{
+            const wrap = document.getElementById('b3dCanvasWrap');
+            if (!wrap) return;
+            wrap.addEventListener('pointerdown', (e) => {{
+                b3dState.dragging = true;
+                b3dState.lastX = e.clientX;
+                b3dState.lastY = e.clientY;
+                b3dState.autoRotate = false;
+                const btn = document.getElementById('b3dAutoRotateBtn');
+                if (btn) btn.classList.remove('active');
+                wrap.setPointerCapture(e.pointerId);
+            }});
+            wrap.addEventListener('pointermove', (e) => {{
+                if (!b3dState.dragging) return;
+                const dx = e.clientX - b3dState.lastX;
+                const dy = e.clientY - b3dState.lastY;
+                b3dState.lastX = e.clientX;
+                b3dState.lastY = e.clientY;
+                b3dState.yaw += dx * 0.012;
+                b3dState.pitch = Math.max(0.08, Math.min(0.85, b3dState.pitch + dy * 0.008));
+            }});
+            const endDrag = () => {{ b3dState.dragging = false; }};
+            wrap.addEventListener('pointerup', endDrag);
+            wrap.addEventListener('pointercancel', endDrag);
+            wrap.addEventListener('wheel', (e) => {{
+                e.preventDefault();
+                zoom3d(e.deltaY < 0 ? 1.08 : 0.92);
+            }}, {{ passive: false }});
+        }}
+
+        function start3dLoop() {{
+            if (b3dAnimId) return;
+            function tick() {{
+                b3dState.pulse += 0.06;
+                if (b3dState.autoRotate && !b3dState.dragging) {{
+                    b3dState.yaw += 0.006;
+                }}
+                render3dBuilding();
+                b3dAnimId = requestAnimationFrame(tick);
+            }}
+            b3dAnimId = requestAnimationFrame(tick);
+        }}
+
+        function render3dBuilding() {{
+            const canvas = document.getElementById('building3dCanvas');
+            if (!canvas || !current3dRecord) return;
+            const info = current3dMode === 'court' ? current3dRecord.court_floor_info : current3dRecord.lvr_floor_info;
+            if (!info) return;
+
+            const dpr = Math.min(window.devicePixelRatio || 1, 2);
+            const rect = canvas.getBoundingClientRect();
+            const W = Math.max(240, rect.width);
+            const H = Math.max(180, rect.height);
+            if (canvas.width !== Math.round(W * dpr) || canvas.height !== Math.round(H * dpr)) {{
+                canvas.width = Math.round(W * dpr);
+                canvas.height = Math.round(H * dpr);
+            }}
+            const ctx = canvas.getContext('2d');
+            ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+            ctx.clearRect(0, 0, W, H);
+
+            const isCourt = current3dMode === 'court';
+            const totalAbove = Math.max(1, info.total_floors || 1);
+            const totalBelow = Math.max(0, info.basement_floors || 0);
+            const totalLevels = totalAbove + totalBelow;
+            const targetSet = new Set(info.target_floors || []);
+
+            // 根據總樓層數動態調整每層高度與建築寬度，確保 1 層透天到 35 層高樓都美觀居中
+            const maxH = H * 0.64 * b3dState.zoom;
+            const floorH = Math.min(26 * b3dState.zoom, maxH / Math.max(totalLevels, 3));
+            const bWidth = Math.min(115, Math.max(58, 96 - totalAbove * 1.1)) * b3dState.zoom;
+            const bDepth = bWidth * 0.72;
+
+            const cosY = Math.cos(b3dState.yaw);
+            const sinY = Math.sin(b3dState.yaw);
+            const cosP = Math.cos(b3dState.pitch);
+            const sinP = Math.sin(b3dState.pitch);
+
+            // 將 3D 世界座標 (x, y向上, z) 投影到 2D 畫布
+            const centerX = W * 0.45;
+            const midYWorld = ((totalAbove - totalBelow) * 0.5) * floorH;
+            const centerY = H * 0.54;
+
+            function proj(x, y, z) {{
+                const rx = x * cosY - z * sinY;
+                const rz = x * sinY + z * cosY;
+                const ry = y - midYWorld;
+                const py = ry * cosP - rz * sinP;
+                const pz = ry * sinP + rz * cosP;
+                const persp = 680 / (680 - pz);
+                return {{
+                    x: centerX + rx * persp,
+                    y: centerY - py * persp,
+                    z: pz
+                }};
+            }}
+
+            function drawPoly(pts, fill, stroke, lineWidth = 1) {{
+                ctx.beginPath();
+                ctx.moveTo(pts[0].x, pts[0].y);
+                for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+                ctx.closePath();
+                if (fill) {{
+                    ctx.fillStyle = fill;
+                    ctx.fill();
+                }}
+                if (stroke) {{
+                    ctx.strokeStyle = stroke;
+                    ctx.lineWidth = lineWidth;
+                    ctx.stroke();
+                }}
+            }}
+
+            // 1. 繪製地面格線平台 (y = 0)
+            const gHalf = bWidth * 1.18;
+            const gPts = [
+                proj(-gHalf, 0, -gHalf),
+                proj(gHalf, 0, -gHalf),
+                proj(gHalf, 0, gHalf),
+                proj(-gHalf, 0, gHalf)
+            ];
+            drawPoly(gPts, 'rgba(30, 41, 59, 0.55)', 'rgba(100, 116, 139, 0.35)', 1);
+
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+            ctx.lineWidth = 1;
+            const gridSteps = 4;
+            for (let i = -gridSteps; i <= gridSteps; i++) {{
+                const d = (i / gridSteps) * gHalf;
+                const p1 = proj(d, 0, -gHalf), p2 = proj(d, 0, gHalf);
+                ctx.beginPath(); ctx.moveTo(p1.x, p1.y); ctx.lineTo(p2.x, p2.y); ctx.stroke();
+                const q1 = proj(-gHalf, 0, d), q2 = proj(gHalf, 0, d);
+                ctx.beginPath(); ctx.moveTo(q1.x, q1.y); ctx.lineTo(q2.x, q2.y); ctx.stroke();
+            }}
+
+            // 繪製單一 3D 樓層方塊（由下往上疊加，確保 Painter's algorithm 遮擋正確）
+            function drawSlab(y0, y1, hw, hd, colors, isTarget) {{
+                const v = [
+                    proj(-hw, y0, -hd), proj(hw, y0, -hd), proj(hw, y0, hd), proj(-hw, y0, hd),
+                    proj(-hw, y1, -hd), proj(hw, y1, -hd), proj(hw, y1, hd), proj(-hw, y1, hd)
+                ];
+                // 4 個側面，依深度 z 排序，先畫背面再畫正面
+                const sides = [
+                    {{ pts: [v[0], v[1], v[5], v[4]], col: colors.front, z: (v[0].z + v[1].z + v[5].z + v[4].z) / 4, face: 'front' }},
+                    {{ pts: [v[1], v[2], v[6], v[5]], col: colors.right, z: (v[1].z + v[2].z + v[6].z + v[5].z) / 4, face: 'right' }},
+                    {{ pts: [v[2], v[3], v[7], v[6]], col: colors.back,  z: (v[2].z + v[3].z + v[7].z + v[6].z) / 4, face: 'back' }},
+                    {{ pts: [v[3], v[0], v[4], v[7]], col: colors.left,  z: (v[3].z + v[0].z + v[4].z + v[7].z) / 4, face: 'left' }}
+                ];
+                sides.sort((a, b) => a.z - b.z);
+                // 只繪製面向觀察者的兩個前側面（外加目標樓層光暈）
+                for (let i = 2; i < 4; i++) {{
+                    const s = sides[i];
+                    drawPoly(s.pts, s.col, colors.stroke, isTarget ? 1.6 : 0.8);
+                    // 畫建築窗戶立面條紋
+                    if (floorH >= 7) {{
+                        const wCols = s.face === 'front' || s.face === 'back' ? 4 : 3;
+                        for (let c = 0; c < wCols; c++) {{
+                            const t0 = (c + 0.18) / wCols;
+                            const t1 = (c + 0.82) / wCols;
+                            const b0 = {{ x: s.pts[0].x + (s.pts[1].x - s.pts[0].x) * t0, y: s.pts[0].y + (s.pts[1].y - s.pts[0].y) * t0 }};
+                            const b1 = {{ x: s.pts[0].x + (s.pts[1].x - s.pts[0].x) * t1, y: s.pts[0].y + (s.pts[1].y - s.pts[0].y) * t1 }};
+                            const u0 = {{ x: s.pts[3].x + (s.pts[2].x - s.pts[3].x) * t0, y: s.pts[3].y + (s.pts[2].y - s.pts[3].y) * t0 }};
+                            const u1 = {{ x: s.pts[3].x + (s.pts[2].x - s.pts[3].x) * t1, y: s.pts[3].y + (s.pts[2].y - s.pts[3].y) * t1 }};
+                            const wy0 = 0.24, wy1 = 0.78;
+                            const wp = [
+                                {{ x: b0.x + (u0.x - b0.x) * wy0, y: b0.y + (u0.y - b0.y) * wy0 }},
+                                {{ x: b1.x + (u1.x - b1.x) * wy0, y: b1.y + (u1.y - b1.y) * wy0 }},
+                                {{ x: b1.x + (u1.x - b1.x) * wy1, y: b1.y + (u1.y - b1.y) * wy1 }},
+                                {{ x: b0.x + (u0.x - b0.x) * wy1, y: b0.y + (u0.y - b0.y) * wy1 }}
+                            ];
+                            drawPoly(wp, colors.window, null);
+                        }}
+                    }}
+                }}
+                // 頂面
+                drawPoly([v[4], v[5], v[6], v[7]], colors.top, colors.stroke, isTarget ? 1.5 : 0.7);
+            }}
+
+            const pulseAlpha = 0.78 + 0.22 * Math.sin(b3dState.pulse);
+            const targetPalette = isCourt ? {{
+                front: `rgba(239, 68, 68, ${{pulseAlpha.toFixed(2)}})`,
+                right: `rgba(185, 28, 28, ${{pulseAlpha.toFixed(2)}})`,
+                back:  `rgba(220, 38, 38, ${{pulseAlpha.toFixed(2)}})`,
+                left:  `rgba(153, 27, 27, ${{pulseAlpha.toFixed(2)}})`,
+                top:   'rgba(252, 165, 165, 0.95)',
+                stroke:'#fef08a',
+                window:'rgba(254, 249, 195, 0.92)'
+            }} : {{
+                front: `rgba(14, 165, 233, ${{pulseAlpha.toFixed(2)}})`,
+                right: `rgba(3, 105, 161, ${{pulseAlpha.toFixed(2)}})`,
+                back:  `rgba(2, 132, 199, ${{pulseAlpha.toFixed(2)}})`,
+                left:  `rgba(7, 89, 133, ${{pulseAlpha.toFixed(2)}})`,
+                top:   'rgba(186, 230, 253, 0.95)',
+                stroke:'#bae6fd',
+                window:'rgba(240, 249, 255, 0.95)'
+            }};
+
+            const normalPalette = {{
+                front: 'rgba(148, 163, 184, 0.42)',
+                right: 'rgba(100, 116, 139, 0.48)',
+                back:  'rgba(148, 163, 184, 0.40)',
+                left:  'rgba(71, 85, 105, 0.50)',
+                top:   'rgba(203, 213, 225, 0.38)',
+                stroke:'rgba(203, 213, 225, 0.38)',
+                window:'rgba(226, 232, 240, 0.25)'
+            }};
+
+            const basementPalette = {{
+                front: 'rgba(71, 85, 105, 0.52)',
+                right: 'rgba(51, 65, 85, 0.58)',
+                back:  'rgba(71, 85, 105, 0.50)',
+                left:  'rgba(30, 41, 59, 0.62)',
+                top:   'rgba(100, 116, 139, 0.35)',
+                stroke:'rgba(148, 163, 184, 0.3)',
+                window:'rgba(148, 163, 184, 0.14)'
+            }};
+
+            // 2. 由最底層 (B_n) 往上繪製到頂層 (totalAbove)
+            const levels = [];
+            for (let b = totalBelow; b >= 1; b--) levels.push(-b);
+            for (let f = 1; f <= totalAbove; f++) levels.push(f);
+
+            const hwBase = bWidth * 0.5;
+            const hdBase = bDepth * 0.5;
+            let anchorTargetY = null;
+
+            levels.forEach(lvl => {{
+                const isTarget = targetSet.has(lvl);
+                const y0 = lvl > 0 ? (lvl - 1) * floorH : lvl * floorH;
+                const y1 = y0 + floorH * 0.94;
+                const expand = isTarget ? 1.07 : 1.0;
+                const pal = isTarget ? targetPalette : (lvl < 0 ? basementPalette : normalPalette);
+                drawSlab(y0, y1, hwBase * expand, hdBase * expand, pal, isTarget);
+                if (isTarget) {{
+                    anchorTargetY = (y0 + y1) * 0.5;
+                }}
+            }});
+
+            // 3. 屋頂機房 / 女兒牆點綴
+            const roofY = totalAbove * floorH;
+            drawSlab(roofY, roofY + Math.min(10, floorH * 0.6), hwBase * 0.42, hdBase * 0.42, {{
+                front: 'rgba(100, 116, 139, 0.7)',
+                right: 'rgba(71, 85, 105, 0.75)',
+                back:  'rgba(100, 116, 139, 0.68)',
+                left:  'rgba(51, 65, 85, 0.78)',
+                top:   'rgba(148, 163, 184, 0.82)',
+                stroke:'rgba(203, 213, 225, 0.5)',
+                window:'transparent'
+            }}, false);
+
+            // 4. 左側樓高標尺 (1F ~ 頂層)
+            const rulerX = -hwBase * 1.45;
+            const rBot = proj(rulerX, -totalBelow * floorH, 0);
+            const rTop = proj(rulerX, totalAbove * floorH, 0);
+            ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(rBot.x, rBot.y);
+            ctx.lineTo(rTop.x, rTop.y);
+            ctx.stroke();
+
+            ctx.font = '700 10px -apple-system, BlinkMacSystemFont, sans-serif';
+            ctx.fillStyle = '#94a3b8';
+            ctx.textAlign = 'right';
+            ctx.textBaseline = 'middle';
+            const ticks = [1, totalAbove];
+            if (totalAbove >= 8) ticks.push(Math.round(totalAbove / 2));
+            if (totalBelow > 0) ticks.push(-totalBelow);
+            [...new Set(ticks)].forEach(t => {{
+                const ty = t > 0 ? (t - 0.5) * floorH : (t + 0.5) * floorH;
+                const pt = proj(rulerX, ty, 0);
+                ctx.fillText(t < 0 ? `B${{Math.abs(t)}}` : `${{t}}F`, pt.x - 5, pt.y);
+            }});
+
+            // 5. 右側標的物樓層引線與發光標籤
+            if (anchorTargetY !== null) {{
+                const pStart = proj(hwBase * 1.07, anchorTargetY, 0);
+                const labelX = Math.min(W - 8, Math.max(pStart.x + 24, W * 0.67));
+                const labelY = Math.max(24, Math.min(H - 36, pStart.y));
+
+                ctx.strokeStyle = isCourt ? '#fde047' : '#38bdf8';
+                ctx.lineWidth = 2;
+                ctx.beginPath();
+                ctx.moveTo(pStart.x, pStart.y);
+                ctx.lineTo(labelX - 4, labelY);
+                ctx.stroke();
+
+                ctx.fillStyle = isCourt ? '#fef08a' : '#7dd3fc';
+                ctx.beginPath();
+                ctx.arc(pStart.x, pStart.y, 3.8, 0, Math.PI * 2);
+                ctx.fill();
+
+                const badgeTxt = `📍 ${{info.target_label}}`;
+                ctx.font = '800 12px -apple-system, BlinkMacSystemFont, sans-serif';
+                const tw = ctx.measureText(badgeTxt).width;
+                const bw = tw + 14;
+                const bh = 24;
+                const bx = Math.min(W - bw - 6, labelX - 2);
+                const by = labelY - bh / 2;
+
+                ctx.fillStyle = isCourt ? '#dc2626' : '#0284c7';
+                ctx.beginPath();
+                ctx.roundRect ? ctx.roundRect(bx, by, bw, bh, 7) : ctx.rect(bx, by, bw, bh);
+                ctx.fill();
+                ctx.strokeStyle = isCourt ? '#fde047' : '#bae6fd';
+                ctx.lineWidth = 1.2;
+                ctx.stroke();
+
+                ctx.fillStyle = '#ffffff';
+                ctx.textAlign = 'left';
+                ctx.textBaseline = 'middle';
+                ctx.fillText(badgeTxt, bx + 7, by + bh / 2 + 0.5);
+            }}
         }}
 
         function exportExcel() {{

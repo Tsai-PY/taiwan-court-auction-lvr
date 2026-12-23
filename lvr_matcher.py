@@ -77,9 +77,18 @@ class LvrMatcher:
                     deal_date TEXT,
                     building_type TEXT,
                     target_type TEXT,
-                    note TEXT
+                    note TEXT,
+                    floor_level TEXT,
+                    total_floors TEXT
                 )
             """)
+            # 檢查舊資料庫是否缺少樓層欄位，若缺少則自動補齊
+            cursor.execute("PRAGMA table_info(transactions)")
+            existing_cols = {row[1] for row in cursor.fetchall()}
+            if "floor_level" not in existing_cols:
+                cursor.execute("ALTER TABLE transactions ADD COLUMN floor_level TEXT DEFAULT ''")
+            if "total_floors" not in existing_cols:
+                cursor.execute("ALTER TABLE transactions ADD COLUMN total_floors TEXT DEFAULT ''")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_county_town ON transactions(county, town)")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_road ON transactions(county, town, road)")
             conn.commit()
@@ -108,14 +117,20 @@ class LvrMatcher:
                 print(f"[實價登錄] 下載失敗: {e}，將嘗試讀取現有資料庫快取。")
                 return
 
-        # 檢查資料庫是否已匯入過該季資料
+        # 檢查資料庫是否已匯入過該季資料（含樓層欄位）
         with sqlite3.connect(self.db_path) as conn:
             c = conn.cursor()
             c.execute("SELECT COUNT(*) FROM transactions")
             cnt = c.fetchone()[0]
-            if cnt > 1000 and not force_reload:
-                print(f"[實價登錄] 本地已有 {cnt:,} 筆實價登錄成交紀錄，直接使用本機索引。")
+            c.execute("SELECT COUNT(*) FROM transactions WHERE total_floors IS NOT NULL AND total_floors != ''")
+            floor_cnt = c.fetchone()[0]
+            if cnt > 1000 and floor_cnt > 100 and not force_reload:
+                print(f"[實價登錄] 本地已有 {cnt:,} 筆實價登錄成交紀錄（含 {floor_cnt:,} 筆樓高資料），直接使用本機索引。")
                 return
+            if cnt > 0 and (floor_cnt <= 100 or force_reload):
+                print("[實價登錄] 偵測到舊版資料庫缺少樓高欄位，正在重新匯入以補齊樓層與總樓層數...")
+                c.execute("DELETE FROM transactions")
+                conn.commit()
 
         print(f"[實價登錄] 正在解析並匯入全國買賣交易資料...")
         try:
@@ -178,6 +193,8 @@ class LvrMatcher:
                 except ValueError:
                     building_area_ping = 0.0
 
+            floor_level = row[9].strip() if len(row) > 9 else ""
+            total_floors = row[10].strip() if len(row) > 10 else ""
             building_type = row[11].strip() if len(row) > 11 else ""
             note = row[26].strip() if len(row) > 26 else ""
 
@@ -187,7 +204,8 @@ class LvrMatcher:
             rows_to_insert.append((
                 county, town, road, address, total_price,
                 unit_price_sqm, unit_price_ping, building_area_ping,
-                deal_date, building_type, target_type, note
+                deal_date, building_type, target_type, note,
+                floor_level, total_floors
             ))
 
         with sqlite3.connect(self.db_path) as conn:
@@ -196,8 +214,9 @@ class LvrMatcher:
                 INSERT INTO transactions (
                     county, town, road, address, total_price,
                     unit_price_sqm, unit_price_ping, building_area,
-                    deal_date, building_type, target_type, note
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    deal_date, building_type, target_type, note,
+                    floor_level, total_floors
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, rows_to_insert)
             conn.commit()
 
@@ -305,6 +324,11 @@ class LvrMatcher:
                 deal_date_str = deal_date_raw
 
             lvr_addr_full = f"{best['town']} {best['address']}".strip()
+            lvr_floor_info = self.parse_floor_info(
+                floor_text=best.get("floor_level") or "",
+                total_text=best.get("total_floors") or "",
+                address=lvr_addr_full
+            )
             return {
                 "lvr_county": best["county"],
                 "lvr_address": lvr_addr_full,
@@ -314,6 +338,9 @@ class LvrMatcher:
                 "lvr_deal_date": deal_date_str,
                 "lvr_building_type": best.get("building_type", "房地買賣"),
                 "lvr_target_type": best.get("target_type", ""),
+                "lvr_floor_raw": best.get("floor_level") or "",
+                "lvr_total_floors_raw": best.get("total_floors") or "",
+                "lvr_floor_info": lvr_floor_info,
                 "match_type": match_type,
                 "diff_analysis": diff_analysis,
                 "lvr_map_url": self.make_lvr_map_url(lvr_addr_full, best["county"]),
@@ -329,11 +356,111 @@ class LvrMatcher:
                 "lvr_deal_date": "-",
                 "lvr_building_type": "-",
                 "lvr_target_type": "-",
+                "lvr_floor_raw": "",
+                "lvr_total_floors_raw": "",
+                "lvr_floor_info": None,
                 "match_type": "未尋獲符合記錄",
                 "diff_analysis": "-",
                 "lvr_map_url": "",
                 "all_matches": []
             }
+
+    @staticmethod
+    def _cn_to_int(s: str) -> Optional[int]:
+        """將中文數字或阿拉伯數字轉為整數（支援 1~99）"""
+        if not s:
+            return None
+        s = s.strip()
+        table = str.maketrans("０１２３４５６７８９", "0123456789")
+        s = s.translate(table)
+        if s.isdigit():
+            return int(s)
+        cn_map = {"零": 0, "〇": 0, "一": 1, "二": 2, "兩": 2, "三": 3, "四": 4,
+                  "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+        if s == "十":
+            return 10
+        if "十" in s:
+            parts = s.split("十", 1)
+            tens = cn_map.get(parts[0], 1) if parts[0] else 1
+            ones = cn_map.get(parts[1], 0) if parts[1] else 0
+            return tens * 10 + ones
+        if s in cn_map:
+            return cn_map[s]
+        return None
+
+    @classmethod
+    def parse_floor_info(cls, floor_text: str = "", total_text: str = "", address: str = "") -> Optional[Dict[str, Any]]:
+        """解析建物總樓層數與標的物所在樓層，回傳供 3D 立體模型渲染的結構化資料"""
+        total_floors = None
+        if total_text:
+            m_tot = re.search(r"([0-9０-９一二三四五六七八九十兩]+)\s*[層樓]?", total_text)
+            if m_tot:
+                total_floors = cls._cn_to_int(m_tot.group(1))
+
+        target_floors: List[int] = []
+        basement_floors = 0
+        is_whole = False
+
+        # 從移轉層次解析
+        if floor_text:
+            if "全" in floor_text:
+                is_whole = True
+            # 地下室
+            for m_b in re.finditer(r"地下([0-9０-９一二三四五六七八九十兩]+)?[層樓]?", floor_text):
+                b_num = cls._cn_to_int(m_b.group(1)) if m_b.group(1) else 1
+                if b_num and b_num <= 10:
+                    target_floors.append(-b_num)
+                    basement_floors = max(basement_floors, b_num)
+            # 地上樓層
+            clean_ft = re.sub(r"地下[0-9０-９一二三四五六七八九十兩]*[層樓]?", "", floor_text)
+            for m_f in re.finditer(r"([0-9０-９一二三四五六七八九十兩]+)\s*[層樓]", clean_ft):
+                f_num = cls._cn_to_int(m_f.group(1))
+                if f_num and 1 <= f_num <= 100:
+                    target_floors.append(f_num)
+
+        # 若移轉層次未解析出目標樓層，嘗試從門牌地址補抓
+        if not target_floors and not is_whole and address:
+            m_addr_b = re.search(r"號.*?地下([0-9０-９一二三四五六七八九十兩]+)?[層樓]?", address)
+            if m_addr_b:
+                b_num = cls._cn_to_int(m_addr_b.group(1)) if m_addr_b.group(1) else 1
+                if b_num and b_num <= 10:
+                    target_floors.append(-b_num)
+                    basement_floors = max(basement_floors, b_num)
+            m_addr_f = re.search(r"號.*?([0-9０-９一二三四五六七八九十兩]+)\s*[層樓F]", address)
+            if m_addr_f:
+                f_num = cls._cn_to_int(m_addr_f.group(1))
+                if f_num and 1 <= f_num <= 100:
+                    target_floors.append(f_num)
+
+        if not total_floors or total_floors <= 0:
+            return None
+
+        if is_whole:
+            target_floors = list(range(1, total_floors + 1))
+
+        target_floors = sorted(set(target_floors))
+        if target_floors:
+            max_pos = max([f for f in target_floors if f > 0], default=0)
+            if max_pos > total_floors:
+                total_floors = max_pos
+
+        # 格式化易讀標籤
+        if is_whole:
+            target_label = f"全棟 (1F~{total_floors}F)"
+        elif target_floors:
+            parts = [f"B{abs(f)}" if f < 0 else f"{f}F" for f in target_floors]
+            target_label = "、".join(parts)
+        else:
+            target_label = "未指定樓層"
+
+        return {
+            "total_floors": total_floors,
+            "basement_floors": basement_floors,
+            "target_floors": target_floors,
+            "is_whole": is_whole,
+            "target_label": target_label,
+            "summary": f"{target_label} / 共{total_floors}層"
+        }
 
     @staticmethod
     def clean_lvr_address(address: str, county: str = "") -> str:
